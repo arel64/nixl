@@ -735,8 +735,15 @@ TEST(Tracing, RequestStoresFixedCorrelationContext) {
     context.spanId = {0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7};
     context.flags = 0x03;
 
-    const nixlXferReqH request(
-        "remote", NIXL_WRITE, DRAM_SEG, DRAM_SEG, 0, nullptr, context, 0x0123456789abcdefULL);
+    const nixlXferReqH request("remote",
+                               NIXL_WRITE,
+                               DRAM_SEG,
+                               DRAM_SEG,
+                               0,
+                               nullptr,
+                               context,
+                               0x0123456789abcdefULL,
+                               nixl_xfer_track_t::NIXL_XFER_TRACK_NONE);
 
     EXPECT_EQ(request.traceContext(), context);
     EXPECT_EQ(request.traceRequestId(), 0x0123456789abcdefULL);
@@ -751,7 +758,8 @@ TEST(Tracing, RequestContextsAreDistinctAndStable) {
                              0,
                              nullptr,
                              nixl::trace::generateTraceContext(),
-                             0);
+                             0,
+                             nixl_xfer_track_t::NIXL_XFER_TRACK_NONE);
     const nixlXferReqH second("remote",
                               NIXL_WRITE,
                               DRAM_SEG,
@@ -759,7 +767,8 @@ TEST(Tracing, RequestContextsAreDistinctAndStable) {
                               0,
                               nullptr,
                               nixl::trace::generateTraceContext(),
-                              0);
+                              0,
+                              nixl_xfer_track_t::NIXL_XFER_TRACK_NONE);
     const auto first_context = first.traceContext();
 
     EXPECT_NE(first_context, second.traceContext());
@@ -767,8 +776,15 @@ TEST(Tracing, RequestContextsAreDistinctAndStable) {
 }
 
 TEST(Tracing, RequestDefaultContextHasInertCorrelation) {
-    const nixlXferReqH request(
-        "remote", NIXL_WRITE, DRAM_SEG, DRAM_SEG, 0, nullptr, nixl::trace::TraceContext{}, 0);
+    const nixlXferReqH request("remote",
+                               NIXL_WRITE,
+                               DRAM_SEG,
+                               DRAM_SEG,
+                               0,
+                               nullptr,
+                               nixl::trace::TraceContext{},
+                               0,
+                               nixl_xfer_track_t::NIXL_XFER_TRACK_NONE);
 
     EXPECT_FALSE(request.traceContext().valid());
 }

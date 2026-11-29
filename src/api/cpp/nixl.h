@@ -354,6 +354,22 @@ class nixlAgent {
         nixl_status_t
         getXferStatus (nixlXferReqH* req_hndl) const;
 
+        /**
+         * @brief  Check the status of transfer request `req_hndl`, and get the entry events of its
+         *         current post, as selected by its trackMode (extra_params of
+         *         createXferReq/makeXferReq).
+         *
+         * @param  req_hndl        Transfer request handle after postXferReq
+         * @param  events     [out] All events of the current post, oldest first. Later calls only
+         *                          add events at the end. The request owns them: they stay valid
+         *                          until the next getXferStatus, postXferReq or releaseXferReq of
+         *                          `req_hndl`.
+         * @return nixl_status_t   NIXL_ERR_WHILE_IN_PROG while in progress after an entry failed,
+         *                         otherwise as getXferStatus(req_hndl)
+         */
+        nixl_status_t
+        getXferStatus(nixlXferReqH *req_hndl,
+                      std::span<const nixl_xfer_entry_event_t> &events) const;
 
         /**
          * @brief  Get the telemetry data associated with `req_hndl`.

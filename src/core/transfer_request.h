@@ -20,9 +20,11 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "nixl_types.h"
 #include "backend_engine.h"
@@ -53,7 +55,8 @@ public:
                  const size_t desc_count,
                  std::shared_ptr<nixlRemoteSection> remote_section_ref,
                  const nixl::trace::TraceContext &trace_context,
-                 const std::uint64_t trace_request_id);
+                 const std::uint64_t trace_request_id,
+                 const nixl_xfer_track_t track_mode);
 
     nixlXferReqH(nixlXferReqH &&) = delete;
     nixlXferReqH(const nixlXferReqH &) = delete;
@@ -97,6 +100,11 @@ public:
     friend class nixlAgent;
 
 private:
+    nixlXferEntryTracking *
+    entryTracking() noexcept {
+        return entryTracking_.has_value() ? &entryTracking_.value() : nullptr;
+    }
+
     nixlBackendEngine *engine = nullptr;
     nixlBackendReqH *backendHandle = nullptr;
 
@@ -115,6 +123,7 @@ private:
 
     const nixl_xfer_op_t backendOp;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
+    std::optional<nixlXferEntryTracking> entryTracking_;
 
     nixl_xfer_telem_t telemetry;
     nixlTime::nixlDuration timer;

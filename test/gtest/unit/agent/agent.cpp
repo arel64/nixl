@@ -1994,5 +1994,91 @@ namespace agent {
         EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
     }
 
+    TEST(agentEntryEvents, FailureEventNamesTheCallersEntry) {
+        constexpr size_t block = 64;
+        constexpr size_t blocks = 8;
+        agentHelper helper(local_agent_name);
+        nixlAgent *agent = helper.getAgent();
+        const auto &engine = helper.getGMockEngine();
+        ON_CALL(engine, capabilities())
+            .WillByDefault(testing::Return(nixl_backend_capability_t::NOTIF |
+                                           nixl_backend_capability_t::XFER_ENTRY_EVENTS));
+        nixlBackendH *backend = nullptr;
+        nixl_b_params_t params;
+        ASSERT_EQ(helper.createBackendWithGMock(params, backend), NIXL_SUCCESS);
+
+        std::vector<char> memory(block * blocks);
+        const auto base = reinterpret_cast<uintptr_t>(memory.data());
+        nixl_reg_dlist_t reg_dlist(DRAM_SEG);
+        reg_dlist.addDesc(nixlBlobDesc(base, memory.size(), 0));
+        nixl_opt_args_t extra_params;
+        extra_params.backends.push_back(backend);
+        ASSERT_EQ(agent->registerMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+
+        nixl_stride_dlist_t strides(DRAM_SEG);
+        strides.emplace(base, block, 0, block, blocks);
+        nixlDlistH *local_side = nullptr;
+        nixlDlistH *remote_side = nullptr;
+        ASSERT_EQ(agent->prepXferDlist(strides, local_side, &extra_params), NIXL_SUCCESS);
+        ASSERT_EQ(agent->prepXferDlist(local_agent_name, strides, remote_side, &extra_params),
+                  NIXL_SUCCESS);
+
+        const uintptr_t failed_addr = base + 5 * block;
+        nixlXferEntryTracking *tracking = nullptr;
+        EXPECT_CALL(engine, prepXfer)
+            .WillOnce([&](const nixl_xfer_op_t &,
+                          const nixl_meta_dlist_t &,
+                          const nixl_meta_dlist_t &,
+                          const std::string &,
+                          nixlBackendReqH *&,
+                          const nixl_opt_b_args_t *opt_args) {
+                tracking = opt_args->entryTracking;
+                return NIXL_SUCCESS;
+            });
+        EXPECT_CALL(engine, postXfer)
+            .WillOnce([&](const nixl_xfer_op_t &,
+                          const nixl_meta_dlist_t &src,
+                          const nixl_meta_dlist_t &,
+                          const std::string &,
+                          nixlBackendReqH *&,
+                          const nixl_opt_b_args_t *) {
+                for (int i = 0; i < src.descCount(); ++i) {
+                    const nixl_status_t status =
+                        src[i].addr == failed_addr ? NIXL_ERR_BACKEND : NIXL_SUCCESS;
+                    tracking->entryCompleted(i, status, 0);
+                }
+                return NIXL_ERR_BACKEND;
+            });
+
+        extra_params.trackMode = nixl_xfer_track_t::NIXL_XFER_TRACK_ERRORS;
+        const std::vector<int> local_indices{0, 1, 5};
+        const std::vector<int> remote_indices{2, 3, 7};
+        nixlXferReqH *req = nullptr;
+        ASSERT_EQ(agent->makeXferReq(NIXL_WRITE,
+                                     *local_side,
+                                     local_indices,
+                                     *remote_side,
+                                     remote_indices,
+                                     req,
+                                     &extra_params),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(agent->postXferReq(req), NIXL_ERR_BACKEND);
+
+        std::span<const nixl_xfer_entry_event_t> events;
+        EXPECT_EQ(agent->getXferStatus(req, events), NIXL_ERR_BACKEND);
+        EXPECT_EQ(events.size(), 1u);
+        const auto failed =
+            std::find_if(events.begin(), events.end(), [](const nixl_xfer_entry_event_t &event) {
+                return event.status != NIXL_SUCCESS;
+            });
+        ASSERT_NE(failed, events.end());
+        EXPECT_EQ(failed->index, 2u);
+
+        EXPECT_EQ(agent->releaseXferReq(req), NIXL_SUCCESS);
+        EXPECT_EQ(agent->releasedDlistH(local_side), NIXL_SUCCESS);
+        EXPECT_EQ(agent->releasedDlistH(remote_side), NIXL_SUCCESS);
+        EXPECT_EQ(agent->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
+    }
+
 } // namespace agent
 } // namespace gtest

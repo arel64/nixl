@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 #include "common/nixl_log.h"
 #include "nixl_types.h"
 #include "nixl_descriptors.h"
@@ -35,6 +36,25 @@ struct TraceContext;
 // level direction or so.
 typedef std::vector<std::pair<std::string, std::string>> notif_list_t;
 
+// The entry events of a request created with a track mode other than NIXL_XFER_TRACK_NONE
+struct nixlXferEntryTracking {
+    nixlXferEntryTracking(nixl_xfer_track_t track_mode, size_t entry_count) : mode(track_mode) {
+        events.reserve(entry_count);
+    }
+
+    // Adds the event of a completed entry if the mode asks for it
+    void
+    entryCompleted(size_t index, nixl_status_t status, uint64_t compressed_size) {
+        if (status == NIXL_SUCCESS && mode == nixl_xfer_track_t::NIXL_XFER_TRACK_ERRORS) {
+            return;
+        }
+        events.emplace_back(index, status, compressed_size);
+    }
+
+    const nixl_xfer_track_t mode;
+    std::vector<nixl_xfer_entry_event_t> events;
+};
+
 
 struct nixlBackendOptionalArgs {
     // During postXfer, user might ask for a notification if supported
@@ -48,6 +68,7 @@ struct nixlBackendOptionalArgs {
     const nixl::trace::TraceContext *traceContext = nullptr;
     std::uint64_t traceRequestId = 0;
     std::uint64_t traceExecution = 0;
+    nixlXferEntryTracking *entryTracking = nullptr;
 };
 
 using nixl_opt_b_args_t = nixlBackendOptionalArgs;

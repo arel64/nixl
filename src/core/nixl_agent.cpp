@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -246,7 +247,8 @@ nixlXferReqH::nixlXferReqH(const std::string &remote_agent,
                            const size_t desc_count,
                            std::shared_ptr<nixlRemoteSection> remote_section_ref,
                            const nixl::trace::TraceContext &trace_context,
-                           const std::uint64_t trace_request_id)
+                           const std::uint64_t trace_request_id,
+                           const nixl_xfer_track_t track_mode)
     : initiatorDescs(local_type),
       targetDescs(remote_type),
       remoteAgent(remote_agent),
@@ -257,6 +259,9 @@ nixlXferReqH::nixlXferReqH(const std::string &remote_agent,
       backendOp(backend_op) {
     initiatorDescs.reserve(desc_count);
     targetDescs.reserve(desc_count);
+    if (track_mode != nixl_xfer_track_t::NIXL_XFER_TRACK_NONE) {
+        entryTracking_.emplace(track_mode, desc_count);
+    }
 }
 
 void
@@ -420,6 +425,29 @@ setNotif(const nixlBackendEngine &engine,
     }
 
     return NIXL_SUCCESS;
+}
+
+[[nodiscard]] nixl_xfer_track_t
+requestedTrackMode(const nixl_opt_args_t *extra_params) {
+    return extra_params ? extra_params->trackMode : nixl_xfer_track_t::NIXL_XFER_TRACK_NONE;
+}
+
+[[nodiscard]] nixl_status_t
+checkTrackMode(const nixlBackendEngine &engine, nixl_xfer_track_t mode) {
+    if (mode == nixl_xfer_track_t::NIXL_XFER_TRACK_NONE ||
+        engine.supportsCapability(nixl_backend_capability_t::XFER_ENTRY_EVENTS)) {
+        return NIXL_SUCCESS;
+    }
+    NIXL_ERROR << "the selected backend '" << engine.getType()
+               << "' does not report per-entry events";
+    return NIXL_ERR_NOT_SUPPORTED;
+}
+
+[[nodiscard]] bool
+anyEntryFailed(std::span<const nixl_xfer_entry_event_t> events) {
+    return std::any_of(events.begin(), events.end(), [](const nixl_xfer_entry_event_t &event) {
+        return event.status != NIXL_SUCCESS;
+    });
 }
 
 } // namespace
@@ -1054,6 +1082,12 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
         return notif_status;
     }
 
+    const nixl_xfer_track_t track_mode = requestedTrackMode(extra_params);
+    const nixl_status_t track_status = checkTrackMode(*backend, track_mode);
+    if (track_status != NIXL_SUCCESS) {
+        return track_status;
+    }
+
     NIXL_SHARED_LOCK_GUARD(data->lock);
     // The prepped remote dlist snapshot is only valid for the remote registration generation
     // it was prepared from: reject if that generation was invalidated or replaced since.
@@ -1079,11 +1113,13 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
                                        desc_count,
                                        std::move(remote_sec_ref),
                                        nixl::trace::TraceContext{data->tracer_.get()},
-                                       nixl::trace::generateRequestId(data->tracer_.get()));
+                                       nixl::trace::generateRequestId(data->tracer_.get()),
+                                       track_mode);
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
 
     size_t total_bytes = 0;
-    const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
+    const bool skip_desc_merge = (extra_params && extra_params->skipDescMerge) ||
+        track_mode != nixl_xfer_track_t::NIXL_XFER_TRACK_NONE;
     ret = mergeIndices(local_descs,
                        remote_descs,
                        local_indices,
@@ -1111,6 +1147,7 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
 
     opt_args.traceContext = &handle->traceContext();
     opt_args.traceRequestId = handle->traceRequestId();
+    opt_args.entryTracking = handle->entryTracking();
     ret = handle->engine->prepXfer(handle->backendOp,
                                    handle->initiatorDescs,
                                    handle->targetDescs,
@@ -1208,7 +1245,8 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                                        local_descs.descCount(),
                                        rem_sec_it->second,
                                        nixl::trace::TraceContext{data->tracer_.get()},
-                                       nixl::trace::generateRequestId(data->tracer_.get()));
+                                       nixl::trace::generateRequestId(data->tracer_.get()),
+                                       requestedTrackMode(extra_params));
     NIXL_TRACE_ATTR(trace_span, "nixl.xfer_request_id", std::to_string(handle->traceRequestId()));
 
     // Currently we loop through and find first local match. Can use a
@@ -1243,6 +1281,13 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
         return notif_status;
     }
 
+    const nixl_status_t track_status =
+        checkTrackMode(*handle->engine, requestedTrackMode(extra_params));
+    if (track_status != NIXL_SUCCESS) {
+        data->addErrorTelemetry(track_status);
+        return track_status;
+    }
+
     handle->notifMsg = opt_args.notifMsg;
     handle->hasNotif = opt_args.hasNotif;
 
@@ -1254,6 +1299,7 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
 
     opt_args.traceContext = &handle->traceContext();
     opt_args.traceRequestId = handle->traceRequestId();
+    opt_args.entryTracking = handle->entryTracking();
     ret1 = handle->engine->prepXfer(handle->backendOp,
                                     handle->initiatorDescs,
                                     handle->targetDescs,
@@ -1435,6 +1481,10 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         req_hndl->timer = *timer;
     }
 
+    if (req_hndl->entryTracking_) {
+        req_hndl->entryTracking_->events.clear();
+    }
+
     // If status is not NIXL_IN_PROG we can repost,
     req_hndl->status = req_hndl->engine->postXfer(req_hndl->backendOp,
                                                   req_hndl->initiatorDescs,
@@ -1511,6 +1561,22 @@ nixlAgent::getXferStatus (nixlXferReqH *req_hndl) const {
 
     // If the status is error when entering this method, it was already logged
     return req_hndl->status;
+}
+
+nixl_status_t
+nixlAgent::getXferStatus(nixlXferReqH *req_hndl,
+                         std::span<const nixl_xfer_entry_event_t> &events) const {
+    const nixl_status_t status = getXferStatus(req_hndl);
+    if (!req_hndl->entryTracking_) {
+        events = {};
+        return status;
+    }
+
+    events = req_hndl->entryTracking_->events;
+    if (status == NIXL_IN_PROG && anyEntryFailed(events)) {
+        return NIXL_ERR_WHILE_IN_PROG;
+    }
+    return status;
 }
 
 nixl_status_t

@@ -2088,6 +2088,7 @@ nixl_capi_status_from_nixl_status(nixl_status_t status) {
     case NIXL_ERR_NOT_SUPPORTED:
     case NIXL_ERR_REMOTE_DISCONNECT:
     case NIXL_ERR_CANCELED:
+    case NIXL_ERR_WHILE_IN_PROG:
         return NIXL_CAPI_ERROR_BACKEND;
     }
     return NIXL_CAPI_ERROR_BACKEND;

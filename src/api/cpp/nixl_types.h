@@ -64,7 +64,35 @@ enum nixl_status_t {
     NIXL_ERR_NOT_SUPPORTED = -9,
     NIXL_ERR_REMOTE_DISCONNECT = -10,
     NIXL_ERR_CANCELED = -11,
-    NIXL_ERR_NO_TELEMETRY = -12
+    NIXL_ERR_NO_TELEMETRY = -12,
+    NIXL_ERR_WHILE_IN_PROG = -13 // In progress, and at least one entry failed
+};
+
+/**
+ * @enum  nixl_xfer_track_t
+ * @brief Which per-entry events a transfer request reports. Chosen at createXferReq/makeXferReq.
+ */
+enum class nixl_xfer_track_t {
+    NIXL_XFER_TRACK_NONE,
+    NIXL_XFER_TRACK_ERRORS,
+    NIXL_XFER_TRACK_ALL,
+};
+
+/**
+ * @struct nixl_xfer_entry_event_t
+ * @brief  The completion of one entry (descriptor) of a transfer request.
+ */
+struct nixl_xfer_entry_event_t {
+    nixl_xfer_entry_event_t(uint64_t entry_index,
+                            nixl_status_t entry_status,
+                            uint64_t compressed_size)
+        : index(entry_index),
+          status(entry_status),
+          compressedSize(compressed_size) {}
+
+    uint64_t index; /**< Entry position in the caller's index or descriptor list */
+    nixl_status_t status; /**< NIXL_SUCCESS or an error code, never NIXL_IN_PROG */
+    uint64_t compressedSize; /**< Compressed size in bytes, set by compressing backends */
 };
 
 /**
@@ -198,6 +226,18 @@ struct nixlAgentOptionalArgs {
      *      Deprecated. Kept for backward compatibility.
      */
     bool skipDescMerge = false;
+
+    /**
+     * @var trackMode Per-entry tracking for this transfer (createXferReq/makeXferReq).
+     *      NIXL_XFER_TRACK_NONE: no entries. NIXL_XFER_TRACK_ERRORS: failed entries only.
+     *      NIXL_XFER_TRACK_ALL: every entry.
+     *      Other than NIXL_XFER_TRACK_NONE: request creation returns NIXL_ERR_NOT_SUPPORTED if
+     *      the selected backend cannot report per-entry events, and makeXferReq does not merge
+     *      consecutive entries (as with skipDescMerge). A merged descriptor spans several
+     *      entries, so its event cannot name one entry, and its compressedSize cannot be split
+     *      between them. The backend can thus get more descriptors than without tracking.
+     */
+    nixl_xfer_track_t trackMode = nixl_xfer_track_t::NIXL_XFER_TRACK_NONE;
 
     /**
      * @var includeConnInfo legacy flag to include connection information in partial metadata.
