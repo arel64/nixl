@@ -212,13 +212,14 @@ TEST_F(LoadedPluginTestFixture, StaleTracePluginApiVersionIsRejected) {
 }
 
 TEST_F(LoadedPluginTestFixture, StalePluginApiVersionIsRejected) {
-    const LogIgnoreGuard lig_mismatch("Plugin API version mismatch");
+    const LogIgnoreGuard lig_mismatch("Plugin API version mismatch.*expected 7, got 6");
     const LogIgnoreGuard lig_missing("Plugin file does not exist");
 
     const auto avail = plugin_manager_.getAvailBackendPluginNames();
     ASSERT_NE(std::find(avail.begin(), avail.end(), "MOCK_STALE_BACKEND"), avail.end());
 
     EXPECT_EQ(plugin_manager_.loadBackendPlugin("MOCK_STALE_BACKEND"), nullptr);
+    EXPECT_GE(lig_mismatch.getIgnoredCount(), 1u);
 
     const auto loaded = plugin_manager_.getLoadedBackendPluginNames();
     EXPECT_EQ(std::find(loaded.begin(), loaded.end(), "MOCK_STALE_BACKEND"), loaded.end());
@@ -226,7 +227,7 @@ TEST_F(LoadedPluginTestFixture, StalePluginApiVersionIsRejected) {
 
 TEST_F(LoadedPluginTestFixture, CurrentPluginApiVersionIsAccepted) {
     EXPECT_TRUE(LoadPlugin(GetMockBackendName()));
-    EXPECT_EQ(NIXL_PLUGIN_API_VERSION, 6);
+    EXPECT_EQ(NIXL_PLUGIN_API_VERSION, 7);
 }
 
 TEST_F(LoadedPluginTestFixture, LoadSinglePluginTest) {

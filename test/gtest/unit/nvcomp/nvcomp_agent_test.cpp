@@ -1152,6 +1152,39 @@ namespace {
         }
     }
 
+    TEST_F(nvcompAgentTest, UcxCallbackCoexistsWithLocalCodec) {
+        std::vector<nixl_backend_t> plugins;
+        ASSERT_EQ(agent_->getAvailPlugins(plugins), NIXL_SUCCESS);
+        if (std::find(plugins.begin(), plugins.end(), "UCX") == plugins.end()) {
+            GTEST_SKIP() << "The callback test requires the UCX plugin";
+        }
+
+        nixlBackendH *ucx = nullptr;
+        ASSERT_EQ(agent_->createBackend("UCX", {}, ucx), NIXL_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(createBackend());
+
+        std::string received;
+        nixlNotifRegistration token;
+        ASSERT_EQ(agent_->registerNotifCallback(
+                      "codec:",
+                      [&](std::string_view sender, std::string_view message) {
+                          EXPECT_EQ(sender, self);
+                          received = message;
+                          return true;
+                      },
+                      token),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(agent_->genNotif(self, "codec:ready"), NIXL_SUCCESS);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        nixl_notifs_t pending;
+        while (received.empty() && std::chrono::steady_clock::now() < deadline) {
+            ASSERT_EQ(agent_->getNotifs(pending), NIXL_SUCCESS);
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(received, "codec:ready");
+        EXPECT_TRUE(pending.empty());
+    }
+
     class nvcompFrameConsumer : public nvcompAgentTest {
     public:
         nvcompFrameConsumer(size_t bytes, std::string codec_params)

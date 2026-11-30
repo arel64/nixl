@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -31,6 +32,7 @@
 #include "agent_data.h"
 #include "nixl_md_manager.h"
 #include "plugin_manager.h"
+#include "notif_dispatcher.h"
 #include "common/configuration.h"
 #include "common/nixl_log.h"
 #include "common/operators.h"
@@ -434,6 +436,7 @@ nixlAgentData::nixlAgentData(const std::string &name, const nixlAgentConfig &con
       // Each backend decides whether it runs a thread, and such a thread shares
       // agent state - so they also decide the effective sync mode.
       lock(effectiveSyncMode(config.syncMode, md_.usesThread())),
+      notifDispatcher_(std::make_shared<nixlNotifDispatcher>()),
       tracer_(makeAgentTracer(name)) {
     if (name.empty()) {
         throw std::invalid_argument("Agent needs a non-empty name");
@@ -461,6 +464,7 @@ nixlAgentData::nixlAgentData(const std::string &name, const nixlAgentConfig &con
 }
 
 nixlAgentData::~nixlAgentData() {
+    notifDispatcher_->shutdown();
     // Runs before any member is destroyed, so no metadata backend thread can
     // still be in the caches below.
     md_.stop();
@@ -576,6 +580,7 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     init_params.pthrDelay = data->config_.pthrDelay;
     init_params.syncMode = data->config_.syncMode;
     init_params.enableTelemetry_ = (data->telemetry_ != nullptr);
+    init_params.notifSink = data->notifDispatcher_.get();
 
     std::unique_ptr<nixlBackendTraceSink> trace_sink;
     if (data->tracer_ != nullptr) {
@@ -637,6 +642,14 @@ nixlAgent::createBackend(const nixl_backend_t &type,
         // First time creating this backend handle, so unique
         // The order of creation sets the preference order
         data->memToBackend[elm].push_back(backend.get());
+    }
+
+    if (backend->supportsCapability(nixl_backend_capability_t::NOTIF) &&
+        !backend->supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK) &&
+        data->notifDispatcher_->hasRegistrations()) {
+        NIXL_WARN << "Backend '" << type << "' of agent '" << data->name_
+                  << "' does not support notification callbacks; its notifications are "
+                     "only available through getNotifs()";
     }
 
     if (backend->supportsRemote()) {
@@ -1637,6 +1650,38 @@ nixlAgent::releasedDlistH (nixlDlistH* dlist_hndl) const {
     NIXL_LOCK_GUARD(data->lock);
     delete dlist_hndl;
     return NIXL_SUCCESS;
+}
+
+nixl_status_t
+nixlAgent::registerNotifCallback(std::string_view prefix,
+                                 nixl_notif_callback_t callback,
+                                 nixlNotifRegistration &registration) {
+    const auto status = data->notifDispatcher_->add(prefix, std::move(callback), registration);
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+
+    // Registration stays silent until a backend that receives notifications is loaded,
+    // since the backend that will deliver them may be created later.
+    NIXL_SHARED_LOCK_GUARD(data->lock);
+    const auto &backends = data->backendEngines_;
+    const auto receives_notifs = [](const auto &backend) {
+        return backend.second->supportsCapability(nixl_backend_capability_t::NOTIF);
+    };
+    const auto supports_callback = [](const auto &backend) {
+        return backend.second->supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK);
+    };
+    if (std::any_of(backends.begin(), backends.end(), receives_notifs) &&
+        std::none_of(backends.begin(), backends.end(), supports_callback)) {
+        NIXL_WARN << "Agent '" << data->name_
+                  << "' registered a notification callback, but no loaded backend supports it";
+    }
+    return status;
+}
+
+nixl_status_t
+nixlAgent::deregisterNotifCallback(nixlNotifRegistration &registration) noexcept {
+    return data->notifDispatcher_->remove(registration);
 }
 
 nixl_status_t
