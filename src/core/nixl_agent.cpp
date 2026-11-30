@@ -1029,7 +1029,7 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
     } else {
         for (auto &loc_bknd : local_side.descs) {
             for (auto &rem_bknd : remote_side.descs) {
-                if (loc_bknd.first == rem_bknd.first) {
+                if (loc_bknd.first == rem_bknd.first && !loc_bknd.first->isTransformingData()) {
                     backend = loc_bknd.first;
                     break;
                 }
@@ -1183,7 +1183,7 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
         }
 
         for (auto & elm : *local_set)
-            if (remote_set->count(elm) != 0) {
+            if (remote_set->count(elm) != 0 && !elm->isTransformingData()) {
                 backend_set.insert(elm);
             }
 

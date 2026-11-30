@@ -96,3 +96,33 @@ nvcomp_codec_dep = declare_dependency(
     include_directories: nvcomp_inc,
     dependencies: [nvcomp_dep, cuda_dep, nixl_common_dep],
 )
+
+nvcomp_engine_lib = static_library('nvcomp_engine',
+    'nvcomp_backend.cpp',
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    dependencies: [nixl_infra, nvcomp_codec_dep],
+    pic: true,
+)
+nvcomp_engine_dep = declare_dependency(
+    link_with: nvcomp_engine_lib,
+    include_directories: nvcomp_inc,
+    dependencies: [nixl_infra, nvcomp_codec_dep],
+)
+
+nvcomp_backend_lib = shared_library('NVCOMP',
+    'nvcomp_plugin.cpp',
+    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    dependencies: nvcomp_engine_dep,
+    link_language: 'cuda',
+    name_prefix: 'libplugin_',
+    install: true,
+    install_dir: plugin_install_dir,
+    build_rpath: nvcomp_lib_dir,
+    install_rpath: nvcomp_lib_dir == '' ? '$ORIGIN/..' : '$ORIGIN/..:' + nvcomp_lib_dir,
+)
+if get_option('buildtype') == 'debug'
+    run_command('sh', '-c',
+        'echo "NVCOMP=' + nvcomp_backend_lib.full_path() + '" >> ' + plugin_build_dir + '/pluginlist',
+        check: true,
+    )
+endif
