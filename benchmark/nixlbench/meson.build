@@ -227,6 +227,11 @@ endif
 
 etcd_inc = etcd_inc_path
 nixl_inc = nixl_path + '/include'
+operations_available = false
+if fs.is_file(nixl_inc / 'nixl_operations_agent.h') and fs.is_file(nixl_inc / 'nixl_operations_agent_types.h') and fs.is_file(nixl_lib_path / 'libnixl_operations.so')
+    nixl_operations_lib = cpp.find_library('nixl_operations', dirs: [nixl_lib_path])
+    operations_available = nixl_operations_lib.found()
+endif
 nvshmem_inc = nvshmem_inc_path
 
 inc_dir = include_directories('.', './src/', nixl_inc)
@@ -373,6 +378,7 @@ summary(
         'UCX GPU Device API': ucx_gpu_device_api_available,
         'nvcc available': nvcc_prog.found(),
         'DOCA GPUNETIO found': doca_gpunetio_dep.found(),
+        'NIXL operations found': operations_available,
     },
     section: 'Optional features',
     bool_yn: true)
@@ -389,6 +395,7 @@ configure_file(
     configuration: {
         'HAVE_ETCD': etcd_available ? '1' : '0',
         'HAVE_NVSHMEM': nvshmem_available ? '1' : '0',
+        'HAVE_NIXL_OPERATIONS': operations_available ? '1' : '0',
         'HAVE_CUDA': cuda_available ? '1' : '0',
         'HAVE_ROCM': nixlbench_rocm_enabled ? '1' : '0',
         'HAVE_CUDA_FABRIC': cuda_fabric_available ? '1' : '0',
@@ -400,6 +407,9 @@ configure_file(
 )
 
 deps = [nixl_lib, nixl_build, nixl_serdes, openmp_dep, gflags_dep, tomlplusplus_dep, asio_dep]
+if operations_available
+    deps += [nixl_operations_lib]
+endif
 args = []
 if raw_cli_available
     deps += [cli11_dep]
@@ -472,6 +482,9 @@ if nvshmem_available
 
     nvcc_command = [nvcc, nvcc_args, '-o', '@OUTPUT@', '@INPUT@']
     nvcc_command += nvcc_cmd_files
+    if operations_available
+        nvcc_command += ['-lnixl_operations']
+    endif
 
     nixlbench_target = custom_target('nixlbench',
         input: 'src/main.cpp',

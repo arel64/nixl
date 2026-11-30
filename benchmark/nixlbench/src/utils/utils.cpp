@@ -159,6 +159,8 @@ NB_ARG_STRING(target_seg_type,
 NB_ARG_STRING(scheme, XFERBENCH_SCHEME_PAIRWISE, "Scheme: pairwise, manytoone, onetomany, tp");
 NB_ARG_STRING(mode, XFERBENCH_MODE_SG, "MODE: SG (Single GPU per proc), MG (Multi GPU per proc)");
 NB_ARG_STRING(op_type, XFERBENCH_OP_WRITE, "Op type: READ, WRITE, QUERY");
+NB_ARG_STRING(operations, "", "Operations list: xfer or compress,xfer,decompress");
+NB_ARG_BOOL(telemetry, false, "Capture per-transfer payload bytes");
 NB_ARG_BOOL(check_consistency, false, "Enable Consistency Check");
 NB_ARG_UINT64(total_buffer_size,
               8LL * 1024 * (1 << 20),
@@ -392,6 +394,8 @@ NB_ARG_STRING(doca_memos_nguid, "", "DOCA_MEMOS namespace GUID (32 hex chars, op
 std::string xferBenchConfig::runtime_type = "";
 std::string xferBenchConfig::worker_type = "";
 std::string xferBenchConfig::backend = "";
+std::string xferBenchConfig::operations;
+bool xferBenchConfig::telemetry = false;
 std::string xferBenchConfig::initiator_seg_type = "";
 std::string xferBenchConfig::target_seg_type = "";
 std::string xferBenchConfig::scheme = "";
@@ -993,6 +997,43 @@ xferBenchConfig::loadParams(void) {
     posix_api_type = NB_ARG(posix_api_type);
     storage_enable_direct = NB_ARG(storage_enable_direct);
     recreate_xfer = NB_ARG(recreate_xfer);
+    operations = NB_ARG(operations);
+    telemetry = NB_ARG(telemetry);
+    if (!operations.empty()) {
+        if (operations != "xfer" && !usesCompression()) {
+            std::cerr << "Invalid --operations list. Use xfer or compress,xfer,decompress"
+                      << std::endl;
+            return -1;
+        }
+        if (!HAVE_NIXL_OPERATIONS) {
+            std::cerr << "--operations requires NIXLBench built with the NIXL operations library"
+                      << std::endl;
+            return -1;
+        }
+        if (worker_type != XFERBENCH_WORKER_NIXL || use_device_api ||
+            op_type == XFERBENCH_OP_QUERY) {
+            std::cerr << "--operations requires the NIXL host worker and READ or WRITE"
+                      << std::endl;
+            return -1;
+        }
+        if (usesCompression()) {
+            if (!HAVE_CUDA || backend != XFERBENCH_BACKEND_UCX ||
+                initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
+                target_seg_type != XFERBENCH_SEG_TYPE_VRAM || num_initiator_dev != 1 ||
+                num_target_dev != 1) {
+                std::cerr << "Compressed operations require UCX, CUDA and one VRAM device per peer"
+                          << std::endl;
+                return -1;
+            }
+            telemetry = true;
+        }
+        recreate_xfer = true;
+    }
+    if (telemetry &&
+        (worker_type != XFERBENCH_WORKER_NIXL || use_device_api || op_type == XFERBENCH_OP_QUERY)) {
+        std::cerr << "--telemetry requires the NIXL host worker and READ or WRITE" << std::endl;
+        return -1;
+    }
     reregister_mem = NB_ARG(reregister_mem);
     prepared_xfer = NB_ARG(prepared_xfer);
     use_hugepages = NB_ARG(use_hugepages);
@@ -1104,6 +1145,21 @@ xferBenchConfig::loadParams(void) {
         }
     }
 
+    const int workers = workerNum();
+    if (usesCompression()) {
+        const auto fits = [&](int devices) {
+            const size_t per_worker = total_buffer_size / devices / workers;
+            return max_block_size <= per_worker / pipeline_depth / max_batch_size;
+        };
+        if (workers < 1 || max_block_size == 0 || max_batch_size == 0 || !fits(num_initiator_dev) ||
+            !fits(num_target_dev)) {
+            std::cerr << "Compressed operations require buffer space for "
+                         "max_block_size * max_batch_size * pipeline_depth per worker on each peer"
+                      << std::endl;
+            return -1;
+        }
+    }
+
     if ((max_block_size * max_batch_size) > (total_buffer_size / num_initiator_dev)) {
         std::cerr
             << "Incorrect buffer size configuration for Initiator"
@@ -1118,7 +1174,6 @@ xferBenchConfig::loadParams(void) {
             << std::endl;
         return -1;
     }
-    const int workers = workerNum();
     const char *worker_kind = use_device_api ? "groups" : "threads";
 
     if ((max_block_size * max_batch_size) > (total_buffer_size / workers)) {
@@ -1210,6 +1265,8 @@ xferBenchConfig::printConfig() {
                     std::to_string(vmm_gdr_capable));
         printOption("VMM locality domain (--use_localized=[-1,0,1])",
                     std::to_string(use_localized));
+        printOption("Operations (--operations)", operations.empty() ? "core" : operations);
+        printOption("Capture payload telemetry (--telemetry=[0,1])", std::to_string(telemetry));
         printOption("Recreate xfer each iteration (--recreate_xfer=[0,1])",
                     std::to_string(recreate_xfer));
         printOption("Re-register memory each iteration (--reregister_mem=[0,1])",
@@ -1876,6 +1933,12 @@ xferBenchUtils::printStats(bool is_target,
                   << std::endl;
         // clang-format on
     }
+    if (!is_target && stats.payload_bytes != 0) {
+        const auto ratio = static_cast<double>(stats.logical_bytes) / stats.payload_bytes;
+        std::cout << "Timed payload bytes " << stats.payload_bytes << ", logical bytes "
+                  << stats.logical_bytes << ", compression ratio " << std::setprecision(6) << ratio
+                  << std::endl;
+    }
 }
 
 bool
@@ -2420,6 +2483,8 @@ xferBenchStats::clear() {
     prepare_duration.clear();
     post_duration.clear();
     transfer_duration.clear();
+    logical_bytes = 0;
+    payload_bytes = 0;
 }
 
 void
@@ -2428,6 +2493,8 @@ xferBenchStats::add(const xferBenchStats &other) {
     prepare_duration.add(other.prepare_duration);
     post_duration.add(other.post_duration);
     transfer_duration.add(other.transfer_duration);
+    logical_bytes += other.logical_bytes;
+    payload_bytes += other.payload_bytes;
 }
 
 void

@@ -496,6 +496,31 @@ parameter being advertised by the installed POSIX plugin.
 The existing flags-only interface remains available for all other commands.
 
 
+### Operations agent transfers
+
+Build NIXL with `-Dbuild_nixl_operations=true` and point NIXLBench at
+that installation. The benchmark detects the installed operations headers
+and library. With no `--operations` option, it uses the ordinary NIXL
+worker. Set `--operations=xfer` to use the operations wrapper for a plain
+copy, or `--operations=compress,xfer,decompress` to run a symmetric
+compressed transfer. The same options are supported in TOML.
+
+Compressed runs use UCX and NVCOMP on both peers with FLOAT16/ANS. Use one
+CUDA device and a VRAM buffer per peer. Start both peers with the same
+operation list. `--enable_pt=1` enables transport and operations progress
+threads. Without progress threads, each process polls its agent.
+`--prepared_xfer=1` uses prepared lists. Both operation lists create a
+fresh request on every iteration.
+
+Each worker on both peers needs at least
+`max_block_size * max_batch_size * pipeline_depth` bytes for compressed
+transfers so concurrent operations use disjoint buffers.
+
+The bandwidth column uses logical bytes. Compressed runs also print the
+summed timed payload bytes and the ratio of summed logical to payload
+bytes. Use `--telemetry=1` to report the same byte totals for a native
+baseline. The byte totals exclude warmup iterations.
+
 ### ASIO Runtime Setup (Recommended - No External Dependencies)
 
 NIXLBench supports ASIO runtime using TCP sockets for metadata exchange. For two-instance UCX runs this removes the need to run an ETCD service or provide `--etcd_endpoints`.

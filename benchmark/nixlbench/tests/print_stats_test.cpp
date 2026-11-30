@@ -120,4 +120,19 @@ TEST(PrintStatsTest, MultiRankSgPairwiseIsNotScaled) {
     EXPECT_DOUBLE_EQ(reportedBandwidth("SG", "pairwise", 2, 4), 1.0);
 }
 
+TEST(PrintStatsTest, PayloadTotalsAggregateAndResetWithTimings) {
+    xferBenchStats first, second;
+    first.logical_bytes = 32;
+    first.payload_bytes = 8;
+    second.logical_bytes = 64;
+    second.payload_bytes = 16;
+
+    first.add(second);
+    EXPECT_EQ(first.logical_bytes, 96u);
+    EXPECT_EQ(first.payload_bytes, 24u);
+    first.clear();
+    EXPECT_EQ(first.logical_bytes, 0u);
+    EXPECT_EQ(first.payload_bytes, 0u);
+}
+
 } // namespace

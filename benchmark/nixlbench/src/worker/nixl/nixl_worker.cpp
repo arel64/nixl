@@ -16,6 +16,7 @@
  */
 
 #include "worker/nixl/nixl_worker.h"
+#include "worker/nixl/operations_request.h"
 #include <algorithm>
 #include <cassert>
 #include <cctype>
@@ -30,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <type_traits>
 #include <sstream>
 #include "utils/neuron.h"
 #include "utils/memos_key.h"
@@ -143,6 +145,11 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     seg_type = GET_SEG_TYPE(isInitiator());
 
 #if HAVE_CUDA
+    if (xferBenchConfig::usesCompression()) {
+        // There is one VRAM allocation device per peer. Select it before NVCOMP
+        // and the operations staging pools bind themselves to the current device.
+        CHECK_CUDA_ERROR(cudaSetDevice(0), "Failed to select the compression device");
+    }
     if ((xferBenchConfig::initiator_seg_type == "VRAM") ||
         (xferBenchConfig::target_seg_type == "VRAM")) {
         initCudaContext();
@@ -153,7 +160,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     std::string backend_name;
     nixl_b_params_t backend_params;
     bool enable_pt = xferBenchConfig::enable_pt;
-    nixl_thread_sync_t sync_mode = xferBenchConfig::num_threads > 1 ?
+    nixl_thread_sync_t sync_mode =
+        (xferBenchConfig::num_threads > 1 || (!xferBenchConfig::operations.empty() && enable_pt)) ?
         nixl_thread_sync_t::NIXL_THREAD_SYNC_RW :
         nixl_thread_sync_t::NIXL_THREAD_SYNC_DEFAULT;
     char hostname[256];
@@ -164,6 +172,7 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
 
     nixlAgentConfig dev_meta;
     dev_meta.useProgThread = enable_pt;
+    dev_meta.captureTelemetry = xferBenchConfig::telemetry;
     dev_meta.syncMode = sync_mode;
 
     agent = new nixlAgent(name, dev_meta);
@@ -483,9 +492,32 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             xferBenchConfig::backend_mems = engine_mems;
         }
     }
+#if HAVE_NIXL_OPERATIONS
+    const bool compression = xferBenchConfig::usesCompression();
+    if (compression || (isInitiator() && !xferBenchConfig::operations.empty())) {
+        nixlOperationsAgentConfig config{
+            .agent = agent, .useProgThread = enable_pt, .backends = {}};
+        if (compression) {
+            CHECK_NIXL_ERROR(agent->createBackend("NVCOMP", {}, codecEngine_),
+                             "Failed to create NVCOMP for compressed operations");
+            config.backends.emplace("NVCOMP", codecEngine_);
+        }
+        try {
+            operations_ = std::make_unique<nixlOperationsAgent>(config);
+        }
+        catch (const std::exception &error) {
+            std::cerr << "Failed to attach the NIXL operations agent: " << error.what()
+                      << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+    }
+#endif
 }
 
 xferBenchNixlWorker::~xferBenchNixlWorker() {
+#if HAVE_NIXL_OPERATIONS
+    operations_.reset();
+#endif
     remote_regs_.clear();
     remote_fds.clear();
     local_regs_.clear();
@@ -1400,6 +1432,13 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         CHECK_NIXL_ERROR(agent->registerMem(desc_list, &opt_args), "registerMem failed");
 
         local_regs_.emplace_back(*agent, backend_engine, seg_type, iov_list);
+        if (codecEngine_) {
+            const auto status = local_regs_.back().registerBackend(codecEngine_, desc_list);
+            if (status != NIXL_SUCCESS) {
+                local_regs_.pop_back();
+                CHECK_NIXL_ERROR(status, "NVCOMP buffer registration failed");
+            }
+        }
 
         /*
          * Workaround for a GUSLI registration bug which resets memory to 0, this initialization
@@ -1482,65 +1521,51 @@ xferBenchNixlWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &io
 
 int
 xferBenchNixlWorker::exchangeMetadata() {
-    int meta_sz, ret = 0;
-
-    // Skip metadata exchange for storage backends or when ETCD is not available
-    if (xferBenchConfig::isStorageBackend()) {
+    if (xferBenchConfig::isStorageBackend() || (!isTarget() && !isInitiator())) {
         return 0;
     }
 
-    if (isTarget()) {
-        std::string local_metadata;
-        const char *buffer;
-        int destrank;
-
-        agent->getLocalMD(local_metadata);
-
-        buffer = local_metadata.data();
-        meta_sz = local_metadata.size();
-
-        if (IS_PAIRWISE_AND_SG()) {
-            destrank = rt->getRank() - xferBenchConfig::num_target_dev;
-            // XXX: Fix up the rank, depends on processes distributed on hosts
-            // assumes placement is adjacent ranks to same node
-        } else {
-            destrank = 0;
+    const int peer_rank = IS_PAIRWISE_AND_SG() ? rt->getRank() +
+            (isInitiator() ? xferBenchConfig::num_initiator_dev :
+                             -xferBenchConfig::num_target_dev) :
+                                                 (isInitiator() ? 1 : 0);
+    const auto send_metadata = [&] {
+        std::string metadata;
+        const auto status = agent->getLocalMD(metadata);
+        if (status != NIXL_SUCCESS) {
+            std::cerr << "NIXL: getLocalMD failed: " << nixlEnumStrings::statusStr(status)
+                      << std::endl;
+            return -1;
         }
-        rt->sendInt(&meta_sz, destrank);
-        rt->sendChar((char *)buffer, meta_sz, destrank);
-    } else if (isInitiator()) {
-        int srcrank;
-
-        if (IS_PAIRWISE_AND_SG()) {
-            srcrank = rt->getRank() + xferBenchConfig::num_initiator_dev;
-            // XXX: Fix up the rank, depends on processes distributed on hosts
-            // assumes placement is adjacent ranks to same node
-        } else {
-            srcrank = 1;
-        }
-
-        ret = rt->recvInt(&meta_sz, srcrank);
-        if (ret < 0) {
+        int size = metadata.size();
+        const int sent = rt->sendInt(&size, peer_rank);
+        return sent < 0 ? sent : rt->sendChar(metadata.data(), size, peer_rank);
+    };
+    const auto receive_metadata = [&] {
+        int size = 0;
+        if (rt->recvInt(&size, peer_rank) < 0 || size <= 0) {
             std::cerr << "NIXL: failed to receive metadata size" << std::endl;
-            return ret;
+            return -1;
         }
-
-        std::string remote_metadata(meta_sz, '\0');
-        ret = rt->recvChar(remote_metadata.data(), meta_sz, srcrank);
-        if (ret < 0) {
+        std::string metadata(size, '\0');
+        if (rt->recvChar(metadata.data(), size, peer_rank) < 0) {
             std::cerr << "NIXL: failed to receive metadata" << std::endl;
-            return ret;
+            return -1;
         }
-
-        nixl_status_t status = agent->loadRemoteMD(remote_metadata, remote_agent_name);
+        const auto status = agent->loadRemoteMD(metadata, remote_agent_name);
         if (status != NIXL_SUCCESS) {
             std::cerr << "NIXL: loadRemoteMD failed: " << nixlEnumStrings::statusStr(status)
                       << std::endl;
             return -1;
         }
-    }
+        return 0;
+    };
 
-    return ret;
+    const int status = isTarget() ? send_metadata() : receive_metadata();
+    if (status < 0 || !xferBenchConfig::usesCompression()) {
+        return status;
+    }
+    return isTarget() ? receive_metadata() : send_metadata();
 }
 
 /**
@@ -1788,7 +1813,8 @@ static nixl_status_t
 registerIterationMem(nixlAgent *agent,
                      const std::vector<xferBenchIOV> &local_iov,
                      const std::vector<xferBenchIOV> &remote_iov,
-                     nixlBackendH *backend_engine) {
+                     nixlBackendH *backend_engine,
+                     nixlBackendH *codec_engine) {
     nixl_opt_args_t reg_args;
     reg_args.backends.push_back(backend_engine);
 
@@ -1796,6 +1822,15 @@ registerIterationMem(nixlAgent *agent,
     nixl_status_t rc = agent->registerMem(local_reg, &reg_args);
     if (rc != NIXL_SUCCESS) {
         return rc;
+    }
+    if (codec_engine) {
+        nixl_opt_args_t codec_args;
+        codec_args.backends = {codec_engine};
+        rc = agent->registerMem(local_reg, &codec_args);
+        if (rc != NIXL_SUCCESS) {
+            (void)agent->deregisterMem(local_reg, &reg_args);
+            return rc;
+        }
     }
 
     if (xferBenchConfig::isStorageBackend()) {
@@ -1814,9 +1849,13 @@ static nixl_status_t
 deregisterIterationMem(nixlAgent *agent,
                        const std::vector<xferBenchIOV> &local_iov,
                        const std::vector<xferBenchIOV> &remote_iov,
-                       nixlBackendH *backend_engine) {
+                       nixlBackendH *backend_engine,
+                       nixlBackendH *codec_engine) {
     nixl_opt_args_t reg_args;
     reg_args.backends.push_back(backend_engine);
+    if (codec_engine) {
+        reg_args.backends.push_back(codec_engine);
+    }
 
     nixl_reg_dlist_t local_reg = iovListToNixlRegDlist(local_iov, GET_SEG_TYPE(true));
     nixl_status_t rc = agent->deregisterMem(local_reg, &reg_args);
@@ -1839,74 +1878,94 @@ deregisterIterationMem(nixlAgent *agent,
 // vector for the lifetime of the run; req/registered track the current
 // nixlXferReqH and registration state so the prepare/post/recycle helpers
 // can be called idempotently.
-struct slotState {
+template<typename Request, typename Dlist> struct slotState {
     std::vector<xferBenchIOV> local_iov;
     std::vector<xferBenchIOV> remote_iov;
-    nixlXferReqH *req = nullptr;
+    Request *req = nullptr;
     bool in_flight = false;
     bool registered = false;
     nixlTime::us_t post_ts = 0;
-    nixlDlistH *prep_local_dlist = nullptr;
-    nixlDlistH *prep_remote_dlist = nullptr;
+    Dlist *prep_local_dlist = nullptr;
+    Dlist *prep_remote_dlist = nullptr;
     std::vector<int> indices;
 };
 
 // Register memory (if --reregister_mem) and create the XferReq for a slot
 // that doesn't already have one. Records the wall-clock time as
 // prepare_duration.
+template<typename Agent, typename Options, typename Request, typename Dlist>
 static nixl_status_t
-prepareSlot(nixlAgent *agent,
+prepareSlot(Agent *executor,
+            nixlAgent *agent,
             nixlBackendH *backend_engine,
+            nixlBackendH *codec_engine,
             const nixl_xfer_op_t op,
             const std::string &target,
-            nixl_opt_args_t &params,
+            const Options &params,
             xferBenchStats &thread_stats,
-            slotState &slot) {
-    const bool reregister = xferBenchConfig::reregister_mem;
+            slotState<Request, Dlist> &slot) {
     const nixlTime::us_t prep_start = nixlTime::getUs();
 
-    if (reregister && !slot.registered) {
-        nixl_status_t rc =
-            registerIterationMem(agent, slot.local_iov, slot.remote_iov, backend_engine);
-        if (rc != NIXL_SUCCESS) {
-            return rc;
+    if (xferBenchConfig::reregister_mem && !slot.registered) {
+        const auto status = registerIterationMem(
+            agent, slot.local_iov, slot.remote_iov, backend_engine, codec_engine);
+        if (status != NIXL_SUCCESS) {
+            return status;
         }
         slot.registered = true;
     }
 
     if (!slot.req) {
-        nixl_status_t rc;
-        if (xferBenchConfig::prepared_xfer) {
-            if (!slot.prep_local_dlist) {
-                nixl_xfer_dlist_t ld(GET_SEG_TYPE(true));
-                nixl_xfer_dlist_t rd(GET_SEG_TYPE(false));
-                prepareTransferDescriptors(ld, rd, slot.local_iov, slot.remote_iov);
-                rc = agent->prepXferDlist(NIXL_INIT_AGENT, ld, slot.prep_local_dlist, &params);
-                if (rc != NIXL_SUCCESS) {
-                    return rc;
+        const auto prepare =
+            [&](const std::string &name, const nixl_xfer_dlist_t &descs, Dlist *&list) {
+                if constexpr (std::is_same_v<Agent, nixlAgent>) {
+                    return executor->prepXferDlist(name, descs, list, &params);
+                } else {
+                    return executor->prepXferDlist(name, descs, list);
                 }
-                rc = agent->prepXferDlist(target, rd, slot.prep_remote_dlist, &params);
-                if (rc != NIXL_SUCCESS) {
-                    return rc;
+            };
+        const bool prepared = xferBenchConfig::prepared_xfer;
+        nixl_status_t status;
+        if (!prepared || !slot.prep_local_dlist) {
+            nixl_xfer_dlist_t local(GET_SEG_TYPE(true)), remote(GET_SEG_TYPE(false));
+            prepareTransferDescriptors(local, remote, slot.local_iov, slot.remote_iov);
+            if (!prepared) {
+                status = executor->createXferReq(op, local, remote, target, slot.req, &params);
+                if (status == NIXL_SUCCESS) {
+                    thread_stats.prepare_duration.add(nixlTime::getUs() - prep_start);
                 }
-                slot.indices.resize(ld.descCount());
-                std::iota(slot.indices.begin(), slot.indices.end(), 0);
+                return status;
             }
-            rc = agent->makeXferReq(op,
-                                    *slot.prep_local_dlist,
-                                    slot.indices,
-                                    *slot.prep_remote_dlist,
-                                    slot.indices,
-                                    slot.req,
-                                    &params);
-        } else {
-            nixl_xfer_dlist_t ld(GET_SEG_TYPE(true));
-            nixl_xfer_dlist_t rd(GET_SEG_TYPE(false));
-            prepareTransferDescriptors(ld, rd, slot.local_iov, slot.remote_iov);
-            rc = agent->createXferReq(op, ld, rd, target, slot.req, &params);
+            status = prepare(NIXL_INIT_AGENT, local, slot.prep_local_dlist);
+            if (status != NIXL_SUCCESS) {
+                return status;
+            }
+            status = prepare(target, remote, slot.prep_remote_dlist);
+            if (status != NIXL_SUCCESS) {
+                return status;
+            }
+            slot.indices.resize(local.descCount());
+            std::iota(slot.indices.begin(), slot.indices.end(), 0);
         }
-        if (rc != NIXL_SUCCESS) {
-            return rc;
+        if constexpr (std::is_same_v<Agent, nixlAgent>) {
+            status = executor->makeXferReq(op,
+                                           *slot.prep_local_dlist,
+                                           slot.indices,
+                                           *slot.prep_remote_dlist,
+                                           slot.indices,
+                                           slot.req,
+                                           &params);
+        } else {
+            status = executor->makeXferReq(op,
+                                           slot.prep_local_dlist,
+                                           slot.indices,
+                                           slot.prep_remote_dlist,
+                                           slot.indices,
+                                           slot.req,
+                                           &params);
+        }
+        if (status != NIXL_SUCCESS) {
+            return status;
         }
     }
 
@@ -1916,10 +1975,11 @@ prepareSlot(nixlAgent *agent,
 
 // Post the slot's request and record post_duration. Marks the slot
 // in-flight; the caller drives completion via getXferStatus.
+template<typename Agent, typename Request, typename Dlist>
 static nixl_status_t
-postSlot(nixlAgent *agent, xferBenchStats &thread_stats, slotState &slot) {
+postSlot(Agent *executor, xferBenchStats &thread_stats, slotState<Request, Dlist> &slot) {
     const nixlTime::us_t post_start = nixlTime::getUs();
-    nixl_status_t rc = agent->postXferReq(slot.req);
+    nixl_status_t rc = executor->postXferReq(slot.req);
     if (rc != NIXL_SUCCESS && rc != NIXL_IN_PROG) {
         return rc;
     }
@@ -1931,55 +1991,84 @@ postSlot(nixlAgent *agent, xferBenchStats &thread_stats, slotState &slot) {
 
 // Tear down the request and (if --reregister_mem) the registration so the
 // next prepareSlot exercises the full lifecycle.
+template<typename Agent, typename Request, typename Dlist>
 static nixl_status_t
-recycleSlot(nixlAgent *agent, nixlBackendH *backend_engine, slotState &slot) {
+recycleSlot(Agent *executor,
+            nixlAgent *agent,
+            nixlBackendH *backend_engine,
+            nixlBackendH *codec_engine,
+            slotState<Request, Dlist> &slot) {
     if (slot.req) {
-        agent->releaseXferReq(slot.req);
+        const auto status = executor->releaseXferReq(slot.req);
+        if (status != NIXL_SUCCESS) {
+            return status;
+        }
         slot.req = nullptr;
     }
-    if (xferBenchConfig::prepared_xfer) {
-        if (slot.prep_local_dlist) {
-            agent->releasedDlistH(slot.prep_local_dlist);
-            slot.prep_local_dlist = nullptr;
-        }
-        if (slot.prep_remote_dlist) {
-            agent->releasedDlistH(slot.prep_remote_dlist);
-            slot.prep_remote_dlist = nullptr;
-        }
-        slot.indices.clear();
+    if (slot.prep_local_dlist) {
+        executor->releasedDlistH(slot.prep_local_dlist);
+        slot.prep_local_dlist = nullptr;
     }
-    if (xferBenchConfig::reregister_mem && slot.registered) {
-        nixl_status_t rc =
-            deregisterIterationMem(agent, slot.local_iov, slot.remote_iov, backend_engine);
+    if (slot.prep_remote_dlist) {
+        executor->releasedDlistH(slot.prep_remote_dlist);
+        slot.prep_remote_dlist = nullptr;
+    }
+    slot.indices.clear();
+    if (slot.registered) {
         slot.registered = false;
-        if (rc != NIXL_SUCCESS) {
-            return rc;
-        }
+        return deregisterIterationMem(
+            agent, slot.local_iov, slot.remote_iov, backend_engine, codec_engine);
     }
     return NIXL_SUCCESS;
 }
 
-// Best-effort teardown for early-exit / error paths.
-static void
-cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotState> &slots) {
-    for (auto &slot : slots) {
-        if (slot.req) {
-            agent->releaseXferReq(slot.req);
-            slot.req = nullptr;
-        }
-        if (slot.prep_local_dlist) {
-            agent->releasedDlistH(slot.prep_local_dlist);
-            slot.prep_local_dlist = nullptr;
-        }
-        if (slot.prep_remote_dlist) {
-            agent->releasedDlistH(slot.prep_remote_dlist);
-            slot.prep_remote_dlist = nullptr;
-        }
-        if (xferBenchConfig::reregister_mem && slot.registered) {
-            deregisterIterationMem(agent, slot.local_iov, slot.remote_iov, backend_engine);
-            slot.registered = false;
+template<typename Agent>
+static nixl_status_t
+progressOperations([[maybe_unused]] Agent *executor) {
+#if HAVE_NIXL_OPERATIONS
+    if constexpr (std::is_same_v<Agent, nixlOperationsAgent>) {
+        if (!xferBenchConfig::enable_pt) {
+            nixl_notifs_t notifs;
+            return executor->getNotifs(notifs);
         }
     }
+#endif
+    return NIXL_SUCCESS;
+}
+
+template<typename Agent, typename Request, typename Dlist>
+static int
+cleanupSlots(Agent *executor,
+             nixlAgent *agent,
+             nixlBackendH *backend_engine,
+             nixlBackendH *codec_engine,
+             std::vector<slotState<Request, Dlist>> &slots,
+             const std::atomic<int> *terminate_ptr,
+             std::atomic<bool> &stop_issuing) {
+    for (auto &slot : slots) {
+        if constexpr (std::is_same_v<Agent, nixlAgent>) {
+            if (slot.req) {
+                executor->releaseXferReq(slot.req);
+                slot.req = nullptr;
+            }
+            (void)recycleSlot(executor, agent, backend_engine, codec_engine, slot);
+        } else {
+            nixlbench::finishOperationsRequest(
+                *executor, slot.req, terminate_ptr, stop_issuing, [&] {
+                    return progressOperations(executor);
+                });
+            const auto status = recycleSlot(executor, agent, backend_engine, codec_engine, slot);
+            if (status != NIXL_SUCCESS) {
+                stop_issuing.store(true);
+                std::cerr << "Failed to recycle operations slot: "
+                          << nixlEnumStrings::statusStr(status) << std::endl;
+            }
+        }
+    }
+    if constexpr (!std::is_same_v<Agent, nixlAgent>) {
+        return stop_issuing.load() ? -1 : 0;
+    }
+    return 0;
 }
 
 // Run num_iter transfers using a sliding window of pipeline_depth in-flight
@@ -1987,17 +2076,22 @@ cleanupSlots(nixlAgent *agent, nixlBackendH *backend_engine, std::vector<slotSta
 // release" baseline (the previous execTransferIterations); --recreate_xfer
 // tears down and rebuilds the request between iterations, --reregister_mem
 // adds the matching registerMem/deregisterMem cycle.
+template<typename Request, typename Dlist, typename Agent, typename Options>
 static int
-execTransferLoop(nixlAgent *agent,
+execTransferLoop(Agent *executor,
+                 nixlAgent *agent,
                  nixlBackendH *backend_engine,
+                 nixlBackendH *codec_engine,
                  const nixl_xfer_op_t op,
                  const std::string &target,
-                 nixl_opt_args_t &params,
+                 const Options &params,
                  const int num_iter,
                  xferBenchStats &thread_stats,
                  const std::vector<xferBenchIOV> &local_iov,
                  const std::vector<xferBenchIOV> &remote_iov,
-                 const std::atomic<int> *terminate_ptr = nullptr) {
+                 const std::atomic<int> *terminate_ptr,
+                 std::atomic<bool> &stop_issuing) {
+    constexpr bool operations = !std::is_same_v<Agent, nixlAgent>;
     const int depth = std::min(xferBenchConfig::pipeline_depth, num_iter);
     if (depth < xferBenchConfig::pipeline_depth) {
         std::cout << "Warning: pipeline_depth (" << xferBenchConfig::pipeline_depth
@@ -2008,11 +2102,14 @@ execTransferLoop(nixlAgent *agent,
     if (local_iov.size() % depth != 0) {
         std::cerr << "Error: descriptor count (" << local_iov.size()
                   << ") is not evenly divisible by pipeline depth (" << depth << ")" << std::endl;
+        if constexpr (operations) {
+            stop_issuing.store(true);
+        }
         return -1;
     }
     const size_t entries_per_slot = local_iov.size() / depth;
 
-    std::vector<slotState> slots(depth);
+    std::vector<slotState<Request, Dlist>> slots(depth);
     for (int s = 0; s < depth; s++) {
         auto lb = local_iov.begin() + s * entries_per_slot;
         auto rb = remote_iov.begin() + s * entries_per_slot;
@@ -2020,110 +2117,158 @@ execTransferLoop(nixlAgent *agent,
         slots[s].remote_iov.assign(rb, rb + entries_per_slot);
     }
 
+    const auto stopping = [&] {
+        return (operations && stop_issuing.load()) || (terminate_ptr && terminate_ptr->load());
+    };
+    const auto cleanup = [&] {
+        return cleanupSlots(
+            executor, agent, backend_engine, codec_engine, slots, terminate_ptr, stop_issuing);
+    };
+    const auto fail = [&] {
+        if constexpr (operations) {
+            stop_issuing.store(true);
+        }
+        cleanup();
+        return -1;
+    };
     int issued = 0;
     int completed = 0;
 
     for (int s = 0; s < depth; s++) {
-        if (terminate_ptr && terminate_ptr->load()) [[unlikely]] {
-            cleanupSlots(agent, backend_engine, slots);
-            return -1;
+        if (stopping()) [[unlikely]] {
+            return fail();
         }
-        nixl_status_t rc =
-            prepareSlot(agent, backend_engine, op, target, params, thread_stats, slots[s]);
+        nixl_status_t rc = prepareSlot(executor,
+                                       agent,
+                                       backend_engine,
+                                       codec_engine,
+                                       op,
+                                       target,
+                                       params,
+                                       thread_stats,
+                                       slots[s]);
         if (rc != NIXL_SUCCESS) [[unlikely]] {
             std::cerr << "prepareSlot failed for slot " << s << ": "
                       << nixlEnumStrings::statusStr(rc) << std::endl;
-            cleanupSlots(agent, backend_engine, slots);
-            return -1;
+            return fail();
         }
-        rc = postSlot(agent, thread_stats, slots[s]);
+        if (operations && stopping()) [[unlikely]] {
+            return fail();
+        }
+        rc = postSlot(executor, thread_stats, slots[s]);
         if (rc != NIXL_SUCCESS) [[unlikely]] {
             std::cerr << "postSlot failed for slot " << s << ": " << nixlEnumStrings::statusStr(rc)
                       << std::endl;
-            cleanupSlots(agent, backend_engine, slots);
-            return -1;
+            return fail();
         }
         issued++;
     }
 
     while (completed < num_iter) {
-        if (terminate_ptr && terminate_ptr->load()) [[unlikely]] {
-            cleanupSlots(agent, backend_engine, slots);
-            return -1;
+        if (stopping()) [[unlikely]] {
+            return fail();
+        }
+        if (progressOperations(executor) != NIXL_SUCCESS) {
+            std::cerr << "Failed to progress operation notifications" << std::endl;
+            return fail();
         }
         for (int s = 0; s < depth; s++) {
             if (!slots[s].in_flight) {
                 continue;
             }
 
-            nixl_status_t rc = agent->getXferStatus(slots[s].req);
+            nixl_status_t rc = executor->getXferStatus(slots[s].req);
             if (rc == NIXL_IN_PROG) {
                 continue;
             }
 
+            slots[s].in_flight = false;
             if (rc != NIXL_SUCCESS) [[unlikely]] {
                 std::cerr << "Transfer failed on slot " << s << ": "
                           << nixlEnumStrings::statusStr(rc) << std::endl;
-                cleanupSlots(agent, backend_engine, slots);
-                return -1;
+                return fail();
             }
 
             completed++;
             thread_stats.transfer_duration.add(nixlTime::getUs() - slots[s].post_ts);
-            slots[s].in_flight = false;
+            if (xferBenchConfig::telemetry) {
+                nixl_xfer_telem_t telemetry;
+                rc = executor->getXferTelemetry(slots[s].req, telemetry);
+                if (rc != NIXL_SUCCESS) {
+                    std::cerr << "getXferTelemetry failed: " << nixlEnumStrings::statusStr(rc)
+                              << std::endl;
+                    return fail();
+                }
+                thread_stats.payload_bytes += telemetry.totalBytes;
+                for (const auto &iov : slots[s].local_iov) {
+                    thread_stats.logical_bytes += iov.len;
+                }
+            }
 
             if (issued >= num_iter) {
                 continue;
             }
 
-            if (terminate_ptr && terminate_ptr->load()) [[unlikely]] {
-                cleanupSlots(agent, backend_engine, slots);
-                return -1;
+            if (stopping()) [[unlikely]] {
+                return fail();
             }
 
             if (recreate) {
-                rc = recycleSlot(agent, backend_engine, slots[s]);
+                rc = recycleSlot(executor, agent, backend_engine, codec_engine, slots[s]);
                 if (rc != NIXL_SUCCESS) [[unlikely]] {
                     std::cerr << "recycleSlot failed for slot " << s << ": "
                               << nixlEnumStrings::statusStr(rc) << std::endl;
-                    cleanupSlots(agent, backend_engine, slots);
-                    return -1;
+                    return fail();
                 }
-                rc = prepareSlot(agent, backend_engine, op, target, params, thread_stats, slots[s]);
+                rc = prepareSlot(executor,
+                                 agent,
+                                 backend_engine,
+                                 codec_engine,
+                                 op,
+                                 target,
+                                 params,
+                                 thread_stats,
+                                 slots[s]);
                 if (rc != NIXL_SUCCESS) [[unlikely]] {
                     std::cerr << "prepareSlot failed on resubmit for slot " << s << ": "
                               << nixlEnumStrings::statusStr(rc) << std::endl;
-                    cleanupSlots(agent, backend_engine, slots);
-                    return -1;
+                    return fail();
                 }
             }
 
-            rc = postSlot(agent, thread_stats, slots[s]);
+            if (operations && stopping()) [[unlikely]] {
+                return fail();
+            }
+            rc = postSlot(executor, thread_stats, slots[s]);
             if (rc != NIXL_SUCCESS) [[unlikely]] {
                 std::cerr << "postSlot failed on resubmit for slot " << s << ": "
                           << nixlEnumStrings::statusStr(rc) << std::endl;
-                cleanupSlots(agent, backend_engine, slots);
-                return -1;
+                return fail();
             }
             issued++;
         }
     }
 
-    cleanupSlots(agent, backend_engine, slots);
-    return 0;
+    return cleanup();
 }
 
+template<typename Request, typename Dlist, typename Agent, typename Options>
 static int
-execTransfer(nixlAgent *agent,
-             nixlBackendH *backend_engine,
-             const std::vector<std::vector<xferBenchIOV>> &local_iovs,
-             const std::vector<std::vector<xferBenchIOV>> &remote_iovs,
-             const nixl_xfer_op_t op,
-             const int num_iter,
-             const int num_threads,
-             xferBenchStats &stats,
-             const std::atomic<int> *terminate_ptr = nullptr) {
+execHostTransfer(Agent *executor,
+                 nixlAgent *agent,
+                 nixlBackendH *backend_engine,
+                 nixlBackendH *codec_engine,
+                 const Options &params,
+                 const std::string &target,
+                 const std::vector<std::vector<xferBenchIOV>> &local_iovs,
+                 const std::vector<std::vector<xferBenchIOV>> &remote_iovs,
+                 const nixl_xfer_op_t op,
+                 const int num_iter,
+                 const int num_threads,
+                 xferBenchStats &stats,
+                 const std::atomic<int> *terminate_ptr = nullptr) {
     int ret = 0;
+    std::atomic<bool> stop_issuing{false};
     stats.clear();
 
     xferBenchTimer total_timer;
@@ -2135,25 +2280,22 @@ execTransfer(nixlAgent *agent,
         const auto &local_iov = local_iovs[tid];
         const auto &remote_iov = remote_iovs[tid];
 
-        // Setup transfer parameters
-        nixl_opt_args_t params;
-        std::string target = xferBenchConfig::isStorageBackend() ? "initiator" : "target";
-        if (!xferBenchConfig::isStorageBackend()) {
-            params.notif = "0xBEEF";
-        }
-
-        int result = execTransferLoop(agent,
-                                      backend_engine,
-                                      op,
-                                      target,
-                                      params,
-                                      num_iter,
-                                      thread_stats,
-                                      local_iov,
-                                      remote_iov,
-                                      terminate_ptr);
+        int result = execTransferLoop<Request, Dlist>(executor,
+                                                      agent,
+                                                      backend_engine,
+                                                      codec_engine,
+                                                      op,
+                                                      target,
+                                                      params,
+                                                      num_iter,
+                                                      thread_stats,
+                                                      local_iov,
+                                                      remote_iov,
+                                                      terminate_ptr,
+                                                      stop_issuing);
 
         if (result != 0) [[unlikely]] {
+#pragma omp atomic write
             ret = result;
         }
 
@@ -2164,6 +2306,36 @@ execTransfer(nixlAgent *agent,
     const nixlTime::us_t total_duration = total_timer.lap();
     stats.total_duration.add(total_duration);
     return ret;
+}
+
+static int
+execTransfer(nixlAgent *agent,
+             nixlBackendH *backend_engine,
+             const std::vector<std::vector<xferBenchIOV>> &local_iovs,
+             const std::vector<std::vector<xferBenchIOV>> &remote_iovs,
+             nixl_xfer_op_t op,
+             int num_iter,
+             int num_threads,
+             xferBenchStats &stats,
+             const std::atomic<int> *terminate_ptr = nullptr) {
+    nixl_opt_args_t params;
+    const bool storage = xferBenchConfig::isStorageBackend();
+    if (!storage) {
+        params.notif = "0xBEEF";
+    }
+    return execHostTransfer<nixlXferReqH, nixlDlistH>(agent,
+                                                      agent,
+                                                      backend_engine,
+                                                      nullptr,
+                                                      params,
+                                                      storage ? "initiator" : "target",
+                                                      local_iovs,
+                                                      remote_iovs,
+                                                      op,
+                                                      num_iter,
+                                                      num_threads,
+                                                      stats,
+                                                      terminate_ptr);
 }
 
 // Runs per_group_iter iterations of the full region list on every kernel group
@@ -2574,6 +2746,48 @@ xferBenchNixlWorker::transfer(size_t block_size,
         remote_mvh = prepareGPURemoteView(remote_iovs);
     }
 
+    const auto transfer_host = [&](int iterations) {
+#if HAVE_NIXL_OPERATIONS
+        if (operations_) {
+            nixl_operations_opt_args_t options;
+            const bool storage = xferBenchConfig::isStorageBackend();
+            if (!storage) {
+                options.notif = "0xBEEF";
+            }
+            if (codecEngine_) {
+                const backendSpecificCfg codec{
+                    codecEngine_, {{"data_type", "FLOAT16"}, {"compression_algorithm", "ANS"}}};
+                options.ops = {opElement(compression::op_compress_lossless_t{}, codec),
+                               op_xfer_t{},
+                               opElement(compression::op_decompress_lossless_t{}, codec)};
+            }
+            return execHostTransfer<nixlOperationsXferReqH, nixlOperationsDlistH>(
+                operations_.get(),
+                agent,
+                backend_engine,
+                codecEngine_,
+                options,
+                storage ? "initiator" : remote_agent_name,
+                local_iovs,
+                remote_iovs,
+                xfer_op,
+                iterations,
+                xferBenchConfig::num_threads,
+                stats,
+                &terminate);
+        }
+#endif
+        return execTransfer(agent,
+                            backend_engine,
+                            local_iovs,
+                            remote_iovs,
+                            xfer_op,
+                            iterations,
+                            xferBenchConfig::num_threads,
+                            stats,
+                            &terminate);
+    };
+
     if (skip > 0) {
         if (xferBenchConfig::use_device_api) {
             ret = execDeviceTransfer(local_mvh,
@@ -2586,15 +2800,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
                                      stats,
                                      &terminate);
         } else {
-            ret = execTransfer(agent,
-                               backend_engine,
-                               local_iovs,
-                               remote_iovs,
-                               xfer_op,
-                               skip,
-                               xferBenchConfig::num_threads,
-                               stats,
-                               &terminate);
+            ret = transfer_host(skip);
         }
         if (ret < 0) {
             return std::variant<xferBenchStats, int>(ret);
@@ -2615,15 +2821,7 @@ xferBenchNixlWorker::transfer(size_t block_size,
                                  stats,
                                  &terminate);
     } else {
-        ret = execTransfer(agent,
-                           backend_engine,
-                           local_iovs,
-                           remote_iovs,
-                           xfer_op,
-                           num_iter,
-                           xferBenchConfig::num_threads,
-                           stats,
-                           &terminate);
+        ret = transfer_host(num_iter);
     }
     if (ret < 0) {
         return std::variant<xferBenchStats, int>(ret);
@@ -2636,7 +2834,6 @@ xferBenchNixlWorker::transfer(size_t block_size,
 void
 xferBenchNixlWorker::poll(size_t block_size) {
     nixl_notifs_t notifs;
-    nixl_status_t status;
     int skip = 0, num_iter = 0, total_iter = 0;
 
     skip = xferBenchConfig::warmup_iter;
@@ -2654,12 +2851,14 @@ xferBenchNixlWorker::poll(size_t block_size) {
     using namespace std::chrono_literals;
     constexpr auto liveness_check_interval = 5s;
     auto last_liveness_check = std::chrono::steady_clock::time_point::min(); // never done before.
+    bool peer_liveness_failed = false;
     auto checkLiveness = [&]() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_liveness_check >= liveness_check_interval) {
             last_liveness_check = now;
             if (rt && !rt->areAllPeersAlive()) {
                 std::cerr << "nixlbench: peer liveness check failed — aborting poll" << std::endl;
+                peer_liveness_failed = true;
                 terminate.store(1);
             }
         }
@@ -2683,20 +2882,40 @@ xferBenchNixlWorker::poll(size_t block_size) {
         return;
     }
 
-    /* Ensure warmup is done*/
-    do {
-        status = agent->getNotifs(notifs);
-        checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS && skip != int(notifs["initiator"].size()));
-    synchronize();
+    const auto poll_notifs = [&] {
+#if HAVE_NIXL_OPERATIONS
+        if (operations_) {
+            return operations_->getNotifs(notifs);
+        }
+#endif
+        return agent->getNotifs(notifs);
+    };
 
-    /* Polling for actual iterations*/
-    do {
-        status = agent->getNotifs(notifs);
-        checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS &&
-             total_iter != int(notifs["initiator"].size()));
-    synchronize();
+    const bool compressed_responder = isTarget() && xferBenchConfig::usesCompression();
+    const auto poll_phase = [&](int expected) {
+        nixl_status_t status;
+        do {
+            status = poll_notifs();
+            checkLiveness();
+        } while (!signaled() && status == NIXL_SUCCESS &&
+                 expected != int(notifs["initiator"].size()));
+
+        if (compressed_responder) {
+            if (status != NIXL_SUCCESS) {
+                nixlbench::abortOperationsCleanup(
+                    "notification polling failed on compressed responder");
+            }
+            if (signaled() && expected != int(notifs["initiator"].size())) {
+                nixlbench::abortOperationsCleanup(
+                    peer_liveness_failed ?
+                        "peer liveness failed before the compressed responder completed the phase" :
+                        "compressed responder interrupted before completing the phase");
+            }
+        }
+        synchronize();
+    };
+    poll_phase(skip);
+    poll_phase(total_iter);
 }
 
 int
