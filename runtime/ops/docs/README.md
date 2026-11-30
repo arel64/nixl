@@ -85,3 +85,23 @@ alignment gaps.
 After invalidating remote storage metadata, release the old remote
 descriptor lists and any unposted requests made from them. Reload peer
 metadata and create fresh handles for the next transfer.
+
+## Python
+
+With `build_nixl_operations` enabled, create a core `nixl_agent` and
+initialize its transport and codec backends before attaching
+`nixl_operations_agent(nixl_operations_agent_config(agent=agent))`. By
+default the Python wrapper supplies initialized backends that advertise
+`supported_ops`. Use the configuration's `backends` argument to select codec
+names explicitly. Keep registration and metadata exchange on the core
+agent. Use the wrapper for transfers and polling.
+
+A plain prepared transfer accepts `opXfer(skip_desc_merge=True)` as its
+transfer step. Set `notif_msg=b""` at post to override a creation message
+with an empty notification. Omit it to keep the creation message.
+
+- [Symmetric WRITE and READ with UCX and NVCOMP](../examples/operations_two_peers.py)
+- [One-sided NVCOMP storage WRITE and readback](../examples/service_storage_example.py)
+  uses a host target by default. Pass `--memory-type vram` for a device
+  target or `--memory-type file` with the GDS_MT backend and
+  `NIXL_GDS_TEST_DIR` set to a GDS-capable filesystem.

@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys as _sys
+
+from . import _bindings
 from ._api import (
     DEFAULT_COMM_PORT,
     nixl_agent,
@@ -34,3 +37,21 @@ __all__ = [
     "nixl_thread_sync_t",
     "nixl_xfer_handle",
 ]
+
+if hasattr(_bindings, "_operations_bindings"):
+    from . import _operations_api
+    from ._operations_api import backendSpecificCfg as backendSpecificCfg
+    from ._operations_api import nixl_operations_agent as nixl_operations_agent
+    from ._operations_api import (
+        nixl_operations_agent_config as nixl_operations_agent_config,
+    )
+    from ._operations_api import opCompressLossless as opCompressLossless
+    from ._operations_api import opCompressLossy as opCompressLossy
+    from ._operations_api import opDecompressLossless as opDecompressLossless
+    from ._operations_api import opDecompressLossy as opDecompressLossy
+    from ._operations_api import opElement as opElement
+    from ._operations_api import opXfer as opXfer
+
+    _operations_bindings = _bindings._operations_bindings
+    _sys.modules[f"{__name__}._operations_bindings"] = _operations_bindings
+    __all__ += _operations_api.__all__

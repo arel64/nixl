@@ -140,6 +140,20 @@ class nixl_xfer_handle:
                 return
 
 
+def _check_handle_owner(agent, handle, handle_type) -> None:
+    if not isinstance(handle, handle_type):
+        raise TypeError(f"Expected a {handle_type.__name__}")
+    if handle._agent is not agent:
+        raise ValueError("Handle belongs to a different agent")
+
+
+def _handle_value(agent, handle, handle_type) -> int:
+    _check_handle_owner(agent, handle, handle_type)
+    if handle._released:
+        raise ValueError("Handle has been released")
+    return handle._handle
+
+
 # Opaque handle for backend can be just int, as it's not passed to the user
 nixl_backend_handle = int
 
@@ -577,7 +591,9 @@ class nixl_agent:
         Returns:
             Tuple of duration, error margin, method
         """
-        duration, err_margin, method = self.agent.estimateXferCost(req_handle._handle)
+        duration, err_margin, method = self.agent.estimateXferCost(
+            _handle_value(self, req_handle, nixl_xfer_handle)
+        )
         if method == nixlBind.NIXL_COST_ANALYTICAL_BACKEND:
             method = "ANALYTICAL_BACKEND"
         else:
@@ -591,7 +607,7 @@ class nixl_agent:
         local_indices: Union[list[int], np.ndarray],
         remote_xfer_side: nixl_prepped_dlist_handle,
         remote_indices: Union[list[int], np.ndarray],
-        notif_msg: bytes = b"",
+        notif_msg: Optional[bytes] = None,
         backends: list[str] = [],
         skip_desc_merge: bool = False,
     ) -> nixl_xfer_handle:
@@ -621,9 +637,9 @@ class nixl_agent:
 
         handle = self.agent.makeXferReq(
             op,
-            local_xfer_side._handle,
+            _handle_value(self, local_xfer_side, nixl_prepped_dlist_handle),
             local_indices,
-            remote_xfer_side._handle,
+            _handle_value(self, remote_xfer_side, nixl_prepped_dlist_handle),
             remote_indices,
             notif_msg,
             handle_list,
@@ -638,7 +654,7 @@ class nixl_agent:
         local_descs: nixlBind.nixlXferDList,
         remote_descs: nixlBind.nixlXferDList,
         remote_agent: str,
-        notif_msg: bytes = b"",
+        notif_msg: Optional[bytes] = None,
         backends: list[str] = [],
     ) -> nixl_xfer_handle:
         """Initialize a transfer operation. This is a combined API, to create a transfer request
@@ -671,7 +687,9 @@ class nixl_agent:
 
         return nixl_xfer_handle(self, handle)
 
-    def transfer(self, handle: nixl_xfer_handle, notif_msg: bytes = b"") -> str:
+    def transfer(
+        self, handle: nixl_xfer_handle, notif_msg: Optional[bytes] = None
+    ) -> str:
         """Initiate a data transfer operation.
         After calling this, the transfer state can be checked asynchronously till completion.
         In case of small transfers that are completed as part of the call itself, return value
@@ -679,13 +697,15 @@ class nixl_agent:
 
         Args:
             handle: Handle to the transfer operation, from make_prepped_xfer, or initialize_xfer.
-            notif_msg: Optional notification message can be specified or updated per transfer call.
-                notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
+            notif_msg: Notification override for this transfer. None keeps any request
+                notification. Use b"" to send an empty message. Text strings are also accepted.
 
         Returns:
             Status of the transfer operation ("DONE", "PROC", or "ERR").
         """
-        status = self.agent.postXferReq(handle._handle, notif_msg)
+        status = self.agent.postXferReq(
+            _handle_value(self, handle, nixl_xfer_handle), notif_msg
+        )
         if status == nixlBind.NIXL_SUCCESS:
             return "DONE"
         elif status == nixlBind.NIXL_IN_PROG:
@@ -702,7 +722,7 @@ class nixl_agent:
         Returns:
             Status of the transfer operation ("DONE", "PROC", or "ERR").
         """
-        status = self.agent.getXferStatus(handle._handle)
+        status = self.agent.getXferStatus(_handle_value(self, handle, nixl_xfer_handle))
         if status == nixlBind.NIXL_SUCCESS:
             return "DONE"
         elif status == nixlBind.NIXL_IN_PROG:
@@ -712,7 +732,7 @@ class nixl_agent:
 
     def get_xfer_telemetry(
         self, handle: nixl_xfer_handle
-    ) -> nixlBind.nixlXferTelemetry:
+    ) -> Optional[nixlBind.nixlXferTelemetry]:
         """Get telemetry information of a transfer request.
         The output object has three time values fields in microseconds
         (startTime, postDuration, xferDuration), as well as integer totalBytes transferred
@@ -723,9 +743,11 @@ class nixl_agent:
             handle: Handle to the transfer operation, from make_prepped_xfer or initialize_xfer.
 
         Returns:
-            nixlXferTelemetry object
+            nixlXferTelemetry object on success or None while still in progress.
         """
-        return self.agent.getXferTelemetry(handle._handle)
+        return self.agent.getXferTelemetry(
+            _handle_value(self, handle, nixl_xfer_handle)
+        )
 
     def get_xfer_trace_info(
         self, handle: nixl_xfer_handle
@@ -742,6 +764,7 @@ class nixl_agent:
             nixlXferTraceInfo object, or None if the request has no trace identity, such as
             when no tracing backend was active at its creation, or if the handle was released.
         """
+        _check_handle_owner(self, handle, nixl_xfer_handle)
         if handle._released:
             return None
         return self.agent.getXferTraceInfo(handle._handle)
@@ -755,7 +778,9 @@ class nixl_agent:
         Returns:
             Name of the backend decided for the transfer.
         """
-        b_handle = self.agent.queryXferBackend(handle._handle)
+        b_handle = self.agent.queryXferBackend(
+            _handle_value(self, handle, nixl_xfer_handle)
+        )
         # this works because there should not be multiple matching handles in the Dict
         return next(
             backendS
@@ -781,6 +806,7 @@ class nixl_agent:
                 refused release. Only
                 successful release invalidates the handle.
         """
+        _check_handle_owner(self, handle, nixl_xfer_handle)
         handle.release()
 
     def release_dlist_handle(self, handle: nixl_prepped_dlist_handle):
@@ -789,6 +815,7 @@ class nixl_agent:
         Args:
             handle: Handle to the descriptor list from make_prepped_dlist.
         """
+        _check_handle_owner(self, handle, nixl_prepped_dlist_handle)
         handle.release()
 
     """

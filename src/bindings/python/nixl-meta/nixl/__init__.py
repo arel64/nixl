@@ -128,6 +128,14 @@ for sub_name in submodules:
         if not attr.startswith("_"):
             setattr(sys.modules[__name__], attr, getattr(module, attr))
 
+if hasattr(_pkg, "_operations_api"):
+    _operations_api = _pkg._operations_api
+    _operations_bindings = _pkg._operations_bindings
+    sys.modules[f"{__name__}._operations_api"] = _operations_api
+    sys.modules[f"{__name__}._operations_bindings"] = _operations_bindings
+    for attr in _operations_api.__all__:
+        setattr(sys.modules[__name__], attr, getattr(_operations_api, attr))
+
 if TYPE_CHECKING:
     from nixl import logging  # noqa: F401
     from nixl._api import (  # type: ignore[attr-defined]  # noqa: F401
