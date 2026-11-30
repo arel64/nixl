@@ -23,6 +23,7 @@ nixl_operations_utils_inc = include_directories('src/utils')
 nixl_operations_lib = library('nixl_operations',
     'src/core/nixl_operations_agent.cpp',
     'src/core/symmetric_runtime.cpp',
+    'src/core/storage_runtime.cpp',
     'src/utils/codec_options.cpp',
     include_directories: [nixl_operations_inc, nixl_operations_utils_inc, utils_inc_dirs],
     dependencies: [nixl_dep, nixl_infra, nixl_common_dep, serdes_interface, cuda_dep, thread_dep],
