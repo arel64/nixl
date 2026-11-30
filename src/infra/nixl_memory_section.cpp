@@ -362,6 +362,12 @@ nixlLocalSection::addDescList(const nixl_reg_dlist_t &mem_elms,
             }
             backend->deregisterMem(local_batch[j].metadataP);
         }
+        // A rejected batch adds no registrations. Drop empty sections from both lookup
+        // indexes so they cannot appear in exported metadata or later deregistration.
+        if (target.isEmpty()) {
+            sectionMap.erase(section_key_t(nixl_mem, backend));
+            memToBackend[nixl_mem].erase(backend);
+        }
     }
     return ret;
 }

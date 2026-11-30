@@ -160,16 +160,30 @@ else
     telemetry_mp_exporter_dep = []
 endif
 
+operations_test_deps = []
+operations_test_inc = []
+operations_test_plugins = []
+if get_option('build_nixl_operations') and ucx_dep.found() and is_variable('ucx_backend_interface')
+    gtest_sources += nixl_operations_test_sources
+    operations_test_inc += include_directories('.')
+    operations_test_plugins += mock_codec_plugin
+    operations_test_deps += nixl_operations_dep
+    if is_variable('nvcomp_backend_lib')
+        cpp_flags += '-DHAVE_NVCOMP_OPERATIONS_TEST'
+        operations_test_plugins += nvcomp_backend_lib
+    endif
+endif
+
 test_exe = executable('gtest',
     sources : gtest_sources,
-    include_directories: [nixl_inc_dirs, utils_inc_dirs, device_api_inc, include_directories('../metrics'), include_directories('../../src/plugins/telemetry/common')],
+    include_directories: [nixl_inc_dirs, utils_inc_dirs, device_api_inc, include_directories('../metrics'), include_directories('../../src/plugins/telemetry/common'), operations_test_inc],
     cpp_args : cpp_flags,
-    dependencies : [nixl_dep, nixl_common_dep, serdes_interface, gpu_dependencies, device_api_dep, gtest_dep, gmock_dep, absl_strings_dep, absl_time_dep, ucx_hw_warning_dep, file_utils_interface, nixl_telemetry_mp_store_dep, telemetry_mp_collector_dep, telemetry_mp_exporter_dep],
+    dependencies : [nixl_dep, nixl_common_dep, serdes_interface, gpu_dependencies, device_api_dep, gtest_dep, gmock_dep, absl_strings_dep, absl_time_dep, ucx_hw_warning_dep, file_utils_interface, nixl_telemetry_mp_store_dep, telemetry_mp_collector_dep, telemetry_mp_exporter_dep, operations_test_deps],
     link_with: [nixl_build_lib],
     install : true
 )
 
-gtest_depends = [trace_recorder_plugin]
+gtest_depends = [trace_recorder_plugin] + operations_test_plugins
 if ucx_dep.found() and is_variable('ucx_backend_interface')
     ucx_trace_receiver = executable('ucx_trace_receiver',
         sources : ['main.cpp', 'common.cpp', 'ucx_trace_receiver.cpp'],

@@ -216,6 +216,11 @@ meson setup build -Drocm_path=/custom/path/to/rocm
 There are a few environment variables that can be set to configure the build:
 - `NIXL_NO_STUBS_FALLBACK`: If not set or 0, build NIXL stub library if the library build fails
 
+### C++ operations agent
+
+Build the optional CUDA-enabled operations library with
+`-Dbuild_nixl_operations=true`. See the [operations runtime guide](runtime/ops/docs/README.md).
+
 ### Building Documentation
 
 If you have Doxygen installed, you can build the documentation:
