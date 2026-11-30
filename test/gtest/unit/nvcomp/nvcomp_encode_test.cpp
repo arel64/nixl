@@ -16,9 +16,11 @@
  */
 
 #include "nvcomp_codec.h"
+#include "nvcomp_cuda_faults.h"
 #include "nvcomp_cuda_test.h"
 #include "nvcomp_frame_reader.h"
 #include "nvcomp_stream_gate.h"
+#include "nvcomp_test_data.h"
 
 #include <algorithm>
 #include <array>
@@ -33,12 +35,6 @@
 
 namespace {
 unsigned int first_packing_grid = 0;
-bool fail_event_record = false;
-bool fail_event_query = false;
-bool fail_stream_query = false;
-bool fail_event_sync = false;
-bool fail_stream_sync = false;
-size_t stream_sync_calls = 0;
 size_t host_free_calls = 0;
 } // namespace
 
@@ -73,52 +69,11 @@ __wrap_cudaFreeHost(void *address) {
     return status;
 }
 
-extern "C" cudaError_t
-__real_cudaEventRecord(cudaEvent_t event, cudaStream_t stream);
-extern "C" cudaError_t
-__real_cudaEventQuery(cudaEvent_t event);
-extern "C" cudaError_t
-__real_cudaStreamQuery(cudaStream_t stream);
-extern "C" cudaError_t
-__real_cudaEventSynchronize(cudaEvent_t event);
-extern "C" cudaError_t
-__real_cudaStreamSynchronize(cudaStream_t stream);
-
-extern "C" cudaError_t
-__wrap_cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
-    return std::exchange(fail_event_record, false) ? cudaErrorInvalidValue :
-                                                     __real_cudaEventRecord(event, stream);
-}
-
-extern "C" cudaError_t
-__wrap_cudaEventQuery(cudaEvent_t event) {
-    return std::exchange(fail_event_query, false) ? cudaErrorInvalidValue :
-                                                    __real_cudaEventQuery(event);
-}
-
-extern "C" cudaError_t
-__wrap_cudaStreamQuery(cudaStream_t stream) {
-    return std::exchange(fail_stream_query, false) ? cudaErrorInvalidValue :
-                                                     __real_cudaStreamQuery(stream);
-}
-
-extern "C" cudaError_t
-__wrap_cudaEventSynchronize(cudaEvent_t event) {
-    return std::exchange(fail_event_sync, false) ? cudaErrorInvalidValue :
-                                                   __real_cudaEventSynchronize(event);
-}
-
-extern "C" cudaError_t
-__wrap_cudaStreamSynchronize(cudaStream_t stream) {
-    ++stream_sync_calls;
-    return std::exchange(fail_stream_sync, false) ? cudaErrorIllegalAddress :
-                                                    __real_cudaStreamSynchronize(stream);
-}
-
 namespace nixl::nvcomp {
 
 namespace {
 
+    using test::cuda_faults;
     using test::readPhase;
     using test::cudaDeviceUnavailable;
     using test::streamGate;
@@ -140,7 +95,7 @@ namespace {
             ASSERT_EQ(status, cudaSuccess) << cudaGetErrorString(status);
             ASSERT_EQ(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), cudaSuccess);
             ASSERT_NO_FATAL_FAILURE(allocateBuffers(buffer_bytes));
-            ASSERT_NO_THROW(codec_ = std::make_unique<encoder>(stream_));
+            ASSERT_NO_THROW(codec_ = std::make_unique<codec>(stream_));
         }
 
         void
@@ -239,7 +194,7 @@ namespace {
         cudaStream_t stream_ = nullptr;
         std::byte *src_ = nullptr;
         std::byte *storage_ = nullptr;
-        std::unique_ptr<encoder> codec_;
+        std::unique_ptr<codec> codec_;
         std::vector<uint8_t> wire_;
         size_t bufferBytes_ = 0;
         size_t encodedBytes_ = 0;
@@ -357,8 +312,9 @@ namespace {
         requests[1].reset();
         EXPECT_EQ(host_free_calls - freed, 1U);
 
+        // The shared codec also owns the pinned decode result table.
         codec_.reset();
-        EXPECT_EQ(host_free_calls - freed, 3U);
+        EXPECT_EQ(host_free_calls - freed, 4U);
     }
 
     TEST_F(nvcompEncodeTest, QueryErrorsDrainBeforeRepost) {
@@ -375,15 +331,15 @@ namespace {
                       NIXL_SUCCESS);
             streamGate gate(stream_);
             ASSERT_EQ(gate.enqueue(), cudaSuccess);
-            fail_event_record = lose_event;
+            cuda_faults.eventRecord = lose_event;
             ASSERT_EQ(request->post(), NIXL_IN_PROG);
-            EXPECT_FALSE(std::exchange(fail_event_record, false));
+            EXPECT_FALSE(std::exchange(cuda_faults.eventRecord, false));
 
-            fail_event_query = !lose_event;
-            fail_stream_query = true;
+            cuda_faults.eventQuery = !lose_event;
+            cuda_faults.streamQuery = true;
             EXPECT_EQ(request->poll(), NIXL_IN_PROG);
-            EXPECT_FALSE(std::exchange(fail_event_query, false));
-            EXPECT_FALSE(std::exchange(fail_stream_query, false));
+            EXPECT_FALSE(std::exchange(cuda_faults.eventQuery, false));
+            EXPECT_FALSE(std::exchange(cuda_faults.streamQuery, false));
             EXPECT_EQ(request->post(), NIXL_ERR_REPOST_ACTIVE);
             EXPECT_EQ(request->poll(), NIXL_IN_PROG);
             EXPECT_TRUE(gate.closed());
@@ -406,16 +362,16 @@ namespace {
             ASSERT_EQ(prepare(plain.size(), plain.size(), NVCOMP_TYPE_UCHAR, request),
                       NIXL_SUCCESS);
             ASSERT_EQ(request->post(), NIXL_IN_PROG);
-            const auto before = stream_sync_calls;
-            fail_event_sync = fail_event;
+            const auto before = cuda_faults.streamSyncCalls;
+            cuda_faults.eventSync = fail_event;
             request.reset();
-            EXPECT_FALSE(std::exchange(fail_event_sync, false));
-            EXPECT_EQ(stream_sync_calls - before, fail_event ? 1U : 0U);
+            EXPECT_FALSE(std::exchange(cuda_faults.eventSync, false));
+            EXPECT_EQ(cuda_faults.streamSyncCalls - before, fail_event ? 1U : 0U);
             EXPECT_EQ(cudaStreamQuery(stream_), cudaSuccess);
         }
-        const auto before = stream_sync_calls;
+        const auto before = cuda_faults.streamSyncCalls;
         codec_.reset();
-        EXPECT_EQ(stream_sync_calls, before);
+        EXPECT_EQ(cuda_faults.streamSyncCalls, before);
     }
 
     class nvcompEncodeDeathTest : public nvcompEncodeTest {};
@@ -430,8 +386,8 @@ namespace {
         ASSERT_EQ(request->post(), NIXL_IN_PROG);
         ASSERT_DEATH(
             {
-                fail_event_sync = true;
-                fail_stream_sync = true;
+                cuda_faults.eventSync = true;
+                cuda_faults.streamSync = true;
                 request.reset();
             },
             "NVCOMP: cannot fence WRITE during teardown on CUDA device.*completion event:.*"
@@ -439,48 +395,26 @@ namespace {
     }
 
     TEST_F(nvcompEncodeTest, PacksAcrossCooperativeWaves) {
-        constexpr size_t slot_bytes = 32U << 20;
-        constexpr size_t input_chunk_bytes = 65536;
-        nvcompBatchedANSCompressOpts_t options{};
-        options.type = nvcomp_rANS;
-        options.data_type = NVCOMP_TYPE_UCHAR;
-        options.states_per_lane = 1;
-        options.histogram_reduction_log2 = 4;
-        size_t max_chunk_bytes = 0;
-        ASSERT_EQ(nvcompBatchedANSCompressGetMaxOutputChunkSize(
-                      input_chunk_bytes, options, &max_chunk_bytes),
-                  nvcompSuccess);
-        const size_t stride = (std::max(input_chunk_bytes, max_chunk_bytes) + 15) / 16 * 16;
-        coalesceLaunch resident{};
-        ASSERT_EQ(getCoalesceLaunch(stride, stream_, resident), cudaSuccess);
-
-        // Each group of three plain chunks gives the first phase two chunks.
-        const size_t multiwave_bytes = (resident.gridSize / 2 + 1) * 3 * input_chunk_bytes;
-        ASSERT_NO_FATAL_FAILURE(allocateBuffers(std::max(slot_bytes, multiwave_bytes)));
+        unsigned int resident_grid = 0;
+        ASSERT_NO_FATAL_FAILURE(test::queryPackingGrid(stream_, resident_grid));
+        const size_t multiwave_bytes = test::multiwaveInputBytes(resident_grid);
+        ASSERT_NO_FATAL_FAILURE(allocateBuffers(std::max(test::slot_bytes, multiwave_bytes)));
 
         const auto check = [&](size_t bytes, bool require_multiwave) {
             SCOPED_TRACE(bytes);
-            std::vector<uint8_t> plain(bytes);
-            for (size_t i = 0; i < bytes; i += input_chunk_bytes) {
-                const auto chunk = std::span{plain}.subspan(i, input_chunk_bytes);
-                const size_t chunk_index = i / input_chunk_bytes;
-                std::ranges::fill(chunk.first(input_chunk_bytes / 2),
-                                  static_cast<uint8_t>(chunk_index));
-                std::ranges::fill(chunk.last(input_chunk_bytes / 2),
-                                  static_cast<uint8_t>(chunk_index >> 8));
-            }
+            const auto plain = test::distinctChunkData(bytes);
             ASSERT_NO_FATAL_FAILURE(upload(plain));
             ASSERT_NO_FATAL_FAILURE(encode(bytes, bytes, NVCOMP_TYPE_UCHAR, NIXL_SUCCESS));
             const auto first = readPhase(wire_, 0, bytes);
             ASSERT_TRUE(first);
             ASSERT_EQ(first->action, 0U);
             ASSERT_GT(first_packing_grid, 0U);
-            const size_t chunks = first->plainBytes / input_chunk_bytes;
-            EXPECT_EQ(first_packing_grid, std::min<size_t>(chunks, resident.gridSize));
+            const size_t chunks = first->plainBytes / test::tested_chunk_bytes;
+            EXPECT_EQ(first_packing_grid, std::min<size_t>(chunks, resident_grid));
             if (require_multiwave) {
                 EXPECT_LT(first_packing_grid, chunks);
             }
-            const bool slot_case = bytes == slot_bytes;
+            const bool slot_case = bytes == test::slot_bytes;
             RecordProperty(slot_case ? "slot_first_phase_chunks" : "multiwave_first_phase_chunks",
                            static_cast<int>(chunks));
             RecordProperty(slot_case ? "slot_first_phase_grid" : "multiwave_first_phase_grid",
@@ -494,8 +428,8 @@ namespace {
             expectSource(plain);
         };
 
-        ASSERT_NO_FATAL_FAILURE(check(slot_bytes, slot_bytes >= multiwave_bytes));
-        if (multiwave_bytes > slot_bytes) {
+        ASSERT_NO_FATAL_FAILURE(check(test::slot_bytes, test::slot_bytes >= multiwave_bytes));
+        if (multiwave_bytes > test::slot_bytes) {
             ASSERT_NO_FATAL_FAILURE(check(multiwave_bytes, true));
         }
     }
