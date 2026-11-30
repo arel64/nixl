@@ -174,6 +174,8 @@ public:
                  const nixl_opt_args_t *extra_params),
                 (const, override));
 
+    MOCK_METHOD(nixl_status_t, getXferTotalBytes, (nixlBackendReqH *, size_t *), (const, override));
+
 private:
     void
     setDefaults();

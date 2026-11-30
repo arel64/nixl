@@ -1093,6 +1093,39 @@ TEST_F(telemetryXferTest, ReleaseRefusalDoesNotCountCompletionOrError) {
     EXPECT_EQ(countOf(events, et::AGENT_ERR_REPOST_ACTIVE), 0);
 }
 
+TEST_F(telemetryXferTest, ReportsBackendWriteBytesAfterImmediateAndPolledCompletion) {
+    EXPECT_CALL(engine_, postXfer)
+        .WillOnce(testing::Return(NIXL_SUCCESS))
+        .WillOnce(testing::Return(NIXL_IN_PROG));
+    EXPECT_CALL(engine_, checkXfer).WillOnce(testing::Return(NIXL_SUCCESS));
+    EXPECT_CALL(engine_, getXferTotalBytes)
+        .WillOnce(testing::DoAll(testing::SetArgPointee<1>(17), testing::Return(NIXL_SUCCESS)))
+        .WillOnce(testing::DoAll(testing::SetArgPointee<1>(23), testing::Return(NIXL_SUCCESS)))
+        .WillOnce(testing::Return(NIXL_ERR_NOT_SUPPORTED))
+        .WillOnce(testing::Return(NIXL_ERR_BACKEND));
+
+    auto *req = createLoopbackReq();
+    ASSERT_NE(req, nullptr);
+    nixl_xfer_telem_t telemetry{};
+    EXPECT_EQ(agent_->postXferReq(req), NIXL_SUCCESS);
+    EXPECT_EQ(agent_->getXferTelemetry(req, telemetry), NIXL_SUCCESS);
+    EXPECT_EQ(telemetry.totalBytes, 17U);
+
+    EXPECT_EQ(agent_->postXferReq(req), NIXL_IN_PROG);
+    {
+        const gtest::LogIgnoreGuard lig("Transfer is not complete yet");
+        EXPECT_EQ(agent_->getXferTelemetry(req, telemetry), NIXL_IN_PROG);
+    }
+    EXPECT_EQ(agent_->getXferStatus(req), NIXL_SUCCESS);
+    EXPECT_EQ(agent_->getXferTelemetry(req, telemetry), NIXL_SUCCESS);
+    EXPECT_EQ(telemetry.totalBytes, 23U);
+
+    EXPECT_EQ(agent_->getXferTelemetry(req, telemetry), NIXL_SUCCESS);
+    EXPECT_EQ(telemetry.totalBytes, buffer_.size());
+    EXPECT_EQ(agent_->getXferTelemetry(req, telemetry), NIXL_ERR_BACKEND);
+    EXPECT_EQ(agent_->releaseXferReq(req), NIXL_SUCCESS);
+}
+
 TEST_F(telemetryXferTest, RejectedRepostKeepsTheInFlightTiming) {
     constexpr auto in_flight = std::chrono::milliseconds(50);
     const gtest::LogIgnoreGuard lig("cannot be reposted");

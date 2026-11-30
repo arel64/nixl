@@ -320,5 +320,12 @@ class nixlBackendEngine {
                          const nixl_opt_args_t *extra_params = nullptr) const {
             return NIXL_ERR_NOT_SUPPORTED;
         }
+
+        // Report bytes produced by a successful WRITE without progressing the request.
+        // Only set the output on success. The default keeps descriptor-based accounting.
+        virtual nixl_status_t
+        getXferTotalBytes(nixlBackendReqH *, size_t *) const {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
 };
 #endif

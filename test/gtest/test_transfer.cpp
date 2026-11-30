@@ -522,6 +522,7 @@ protected:
                     status = from.getXferTelemetry(xfer_req, telemetry);
                     EXPECT_EQ(status, expected_telem_status);
                     if (expected_telem_status == NIXL_SUCCESS) {
+                        EXPECT_EQ(telemetry.totalBytes, size * count);
                         EXPECT_TRUE(telemetry.startTime > min_chrono_time);
                         EXPECT_TRUE(telemetry.postDuration > chrono_period_us_t(0));
                         EXPECT_TRUE(telemetry.xferDuration > chrono_period_us_t(0));

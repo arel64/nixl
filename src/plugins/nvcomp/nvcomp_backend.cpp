@@ -380,3 +380,28 @@ nixlNvcompEngine::releaseReqH(nixlBackendReqH *handle) const {
     requests_.erase(it);
     return NIXL_SUCCESS;
 }
+
+nixl_status_t
+nixlNvcompEngine::getXferTotalBytes(nixlBackendReqH *handle, size_t *out) const {
+    if (!handle || !out) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    const auto &transfer = *static_cast<const request *>(handle);
+    if (transfer.read) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+    if (transfer.status != NIXL_SUCCESS) {
+        return transfer.status;
+    }
+
+    size_t total = 0;
+    for (const auto &write : transfer.writes) {
+        const size_t bytes = write->encodedBytes();
+        if (bytes > std::numeric_limits<size_t>::max() - total) {
+            return NIXL_ERR_BACKEND;
+        }
+        total += bytes;
+    }
+    *out = total;
+    return NIXL_SUCCESS;
+}

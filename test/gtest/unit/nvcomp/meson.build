@@ -55,9 +55,9 @@ if is_variable('nvcomp_codec_dep')
     test('nvcomp_decode', nvcomp_decode_test, timeout: 120)
 
     nvcomp_agent_test = executable('nvcomp_agent_test',
-        ['nvcomp_agent_test.cpp', 'nvcomp_finite_delay.cu'],
+        ['nvcomp_agent_test.cpp', 'nvcomp_finite_delay.cu', '../../common.cpp'],
         include_directories: utils_inc_dirs,
-        dependencies: [nixl_dep, nixl_infra, nvcomp_dep, cuda_dep, gtest_dep],
+        dependencies: [nixl_dep, nixl_infra, nixl_common_dep, nvcomp_dep, cuda_dep, gtest_dep],
         link_language: 'cuda',
         build_rpath: nvcomp_lib_dir,
     )

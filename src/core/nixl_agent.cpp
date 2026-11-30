@@ -1526,7 +1526,20 @@ nixlAgent::getXferTelemetry(const nixlXferReqH *req_hndl, nixl_xfer_telem_t &tel
         return req_hndl->status;
     }
 
+    size_t total_bytes = req_hndl->telemetry.totalBytes;
+    if (req_hndl->backendOp == NIXL_WRITE) {
+        size_t measured_bytes = 0;
+        const auto status =
+            req_hndl->engine->getXferTotalBytes(req_hndl->backendHandle, &measured_bytes);
+        if (status == NIXL_SUCCESS) {
+            total_bytes = measured_bytes;
+        } else if (status != NIXL_ERR_NOT_SUPPORTED) {
+            return status;
+        }
+    }
+
     telemetry = req_hndl->telemetry;
+    telemetry.totalBytes = total_bytes;
     return NIXL_SUCCESS;
 }
 

@@ -19,6 +19,7 @@
 #include "nvcomp_cuda_test.h"
 #include "nvcomp_frame_reader.h"
 #include "nvcomp_stream_gate.h"
+#include "../../common.h"
 
 #include <algorithm>
 #include <array>
@@ -920,6 +921,71 @@ namespace {
         ASSERT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
 
         expectGuards(1);
+    }
+
+    TEST_F(nvcompAgentTest, ReportsEncodedBytesForEachExecution) {
+        gtest::ScopedEnv env;
+        env.addVar("NIXL_TELEMETRY_ENABLE", "y");
+        env.addVar("NIXL_TELEMETRY_EXPORTER", "NOP");
+        agent_.reset();
+        agent_ = std::make_unique<nixlAgent>(self, nixlAgentConfig{});
+        ASSERT_NO_FATAL_FAILURE(createBackend());
+        ASSERT_NO_FATAL_FAILURE(makeBuffers());
+
+        auto opts = hints_;
+        opts.customParam = codec_blob;
+        opts.skipDescMerge = true;
+        nixlXferReqH *write = nullptr;
+        ASSERT_NO_FATAL_FAILURE(
+            makeRequest(NIXL_WRITE, descriptors(0, 2), descriptors(1, 2), write, opts));
+
+        std::array<size_t, 2> totals{};
+        std::vector<uint8_t> wire(region_bytes);
+        for (size_t execution = 0; execution < totals.size(); ++execution) {
+            SCOPED_TRACE(execution);
+            if (execution == 1) {
+                // Give the second pair a wider but still compressible distribution.
+                std::mt19937 random(42);
+                std::vector<uint8_t> plain(pair_bytes);
+                std::ranges::generate(plain,
+                                      [&random] { return static_cast<uint8_t>(random() & 15); });
+                ASSERT_EQ(cudaMemcpyAsync(buffer(0) + pair_bytes,
+                                          plain.data(),
+                                          plain.size(),
+                                          cudaMemcpyHostToDevice,
+                                          stream_),
+                          cudaSuccess);
+                ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+            }
+
+            ASSERT_NO_FATAL_FAILURE(fill(buffer(1), sentinel, region_bytes));
+            ASSERT_EQ(agent_->postXferReq(write), NIXL_IN_PROG);
+            nixl_xfer_telem_t telemetry{};
+            EXPECT_EQ(agent_->getXferTelemetry(write, telemetry), NIXL_IN_PROG);
+            ASSERT_EQ(waitFor(write, NIXL_IN_PROG), NIXL_SUCCESS);
+            ASSERT_EQ(agent_->getXferTelemetry(write, telemetry), NIXL_SUCCESS);
+            EXPECT_EQ(telemetry.descCount, 2U);
+
+            ASSERT_EQ(cudaMemcpyAsync(
+                          wire.data(), buffer(1), wire.size(), cudaMemcpyDeviceToHost, stream_),
+                      cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+            for (size_t pair = 0; pair < 2; ++pair) {
+                const auto frame = std::span{wire}.subspan(pair * pair_bytes, pair_bytes);
+                const auto first = readPhase(frame, 0, pair_bytes);
+                ASSERT_TRUE(first);
+                ASSERT_LT(first->plainBytes, pair_bytes);
+                const size_t tail_start = (first->end + 15) / 16 * 16;
+                const auto tail = readPhase(frame, tail_start, pair_bytes - first->plainBytes);
+                ASSERT_TRUE(tail);
+                EXPECT_EQ(first->plainBytes + tail->plainBytes, pair_bytes);
+                totals[execution] += tail->end;
+            }
+            EXPECT_EQ(telemetry.totalBytes, totals[execution]);
+            EXPECT_LT(telemetry.totalBytes, region_bytes);
+        }
+        EXPECT_GT(totals[1], totals[0]);
+        ASSERT_NO_FATAL_FAILURE(release(write));
     }
 
     TEST_F(nvcompAgentTest, HeldBorrowedStreamKeepsBothDirectionsInProgress) {

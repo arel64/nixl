@@ -74,6 +74,8 @@ public:
     checkXfer(nixlBackendReqH *handle) const override;
     nixl_status_t
     releaseReqH(nixlBackendReqH *handle) const override;
+    nixl_status_t
+    getXferTotalBytes(nixlBackendReqH *handle, size_t *out) const override;
 
 private:
     struct initConfig;

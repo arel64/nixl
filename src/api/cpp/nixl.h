@@ -358,6 +358,8 @@ class nixlAgent {
 
         /**
          * @brief  Get the telemetry data associated with `req_hndl`.
+         *         For a completed WRITE, totalBytes uses the backend's measured output length
+         *         when available. Otherwise it uses the total descriptor length.
          *
          * @param  req_hndl        Transfer request handle obtained from makeXferReq/createXferReq
          * @param  telemetry [out] Output telemetry information

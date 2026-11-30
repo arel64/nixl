@@ -139,6 +139,18 @@ void roundTrip(void *src, void *encoded, void *decoded, size_t bytes, uint64_t d
 }
 ```
 
+## Encoded size
+
+Enable telemetry capture with `nixlAgentConfig::captureTelemetry` or
+`NIXL_TELEMETRY_ENABLE=y`. After a WRITE succeeds, call `getXferTelemetry` on the request
+before reposting or releasing it. Its `totalBytes` is the sum of the measured encoded
+frame lengths, including both phase headers, chunk tables and alignment padding between
+phases. Each frame begins at its destination descriptor address. A batched WRITE reports
+one aggregate. Use a single-pair request when you need the length of each frame.
+
+With capture disabled, the query returns `NIXL_ERR_NO_TELEMETRY`. Build the NIXL core and
+plugins together with support for the backend byte-count hook.
+
 ## Frame format
 
 A frame contains 16-byte-aligned phases. Each phase has a 32-byte little-endian header with

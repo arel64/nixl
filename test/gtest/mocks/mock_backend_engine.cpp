@@ -97,6 +97,12 @@ MockBackendEngine::releaseReqH(nixlBackendReqH *handle) const {
 }
 
 nixl_status_t
+MockBackendEngine::getXferTotalBytes(nixlBackendReqH *handle, size_t *out) const {
+    assert(sharedState > 0);
+    return gmock_backend_engine->getXferTotalBytes(handle, out);
+}
+
+nixl_status_t
 MockBackendEngine::prepMemView(const nixl_meta_dlist_t &dlist,
                                nixlMemViewH &mvh,
                                const nixl_opt_b_args_t *opt_args) const {
