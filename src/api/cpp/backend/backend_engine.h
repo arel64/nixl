@@ -171,6 +171,12 @@ class nixlBackendEngine {
             return supportsCapability(nixl_backend_capability_t::NOTIF);
         }
 
+        // A transforming backend changes the data representation during a transfer.
+        virtual bool
+        isTransformingData() const {
+            return false;
+        }
+
         [[nodiscard]] bool
         supportsCapability(nixl_backend_capability_t cap) const noexcept {
             return (static_cast<uint64_t>(capabilities_) & static_cast<uint64_t>(cap)) != 0;
