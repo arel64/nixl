@@ -507,7 +507,7 @@ public:
 
 private:
     bool
-    progressRequests(bool *local_work = nullptr) {
+    progressRequests() {
         const std::lock_guard lock(requestMutex_);
         decltype(notifications_) messages;
         {
@@ -517,10 +517,10 @@ private:
         for (const auto &[sender, message] : messages) {
             symmetric_.receive(sender, message);
         }
-        const bool peer_busy = symmetric_.progressPeers(local_work);
-        std::erase_if(activeRequests_, [this, local_work](auto *request) {
+        const bool peer_busy = symmetric_.progressPeers();
+        std::erase_if(activeRequests_, [this](auto *request) {
             if (request->symmetric) {
-                request->status = symmetric_.progress(*request->symmetric, local_work);
+                request->status = symmetric_.progress(*request->symmetric);
             } else if (request->storage) {
                 request->status = storage_.progress(*request->storage);
             } else {
@@ -551,11 +551,10 @@ private:
         using namespace std::chrono_literals;
         const auto has_work = [this] { return requestsPosted_ || !notifications_.empty(); };
         bool active = false;
-        bool local_work = false;
         while (!stop.stop_requested()) {
             {
                 std::unique_lock lock(queueMutex_);
-                if (active && local_work) {
+                if (active) {
                     const auto deadline = std::chrono::steady_clock::now() + 5us;
                     while (!stop.stop_requested() && !has_work()) {
                         lock.unlock();
@@ -565,16 +564,13 @@ private:
                             break;
                         }
                     }
-                } else if (active) {
-                    queueChanged_.wait_for(lock, stop, 100us, has_work);
                 } else {
                     queueChanged_.wait(lock, stop, has_work);
                 }
                 requestsPosted_ = false;
             }
             if (!stop.stop_requested()) {
-                local_work = false;
-                active = progressRequests(&local_work);
+                active = progressRequests();
             }
         }
     }

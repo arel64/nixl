@@ -457,7 +457,7 @@ symmetricRuntime::advanceSend(symmetricRequest &request, sendChunk &chunk) {
 }
 
 nixl_status_t
-symmetricRuntime::progressSend(symmetricRequest &request, bool *local_work) {
+symmetricRuntime::progressSend(symmetricRequest &request) {
     const auto advance = [this, &request](auto &chunk) {
         auto status = advanceSend(request, *chunk);
         if (status != NIXL_IN_PROG) {
@@ -522,11 +522,6 @@ symmetricRuntime::progressSend(symmetricRequest &request, bool *local_work) {
         }
     }
 
-    if (local_work && !*local_work) {
-        *local_work = std::ranges::any_of(request.active, [](const auto &chunk) {
-            return chunk && !chunk->sending && chunk->status == NIXL_IN_PROG;
-        });
-    }
     if (std::ranges::any_of(request.active, [](const auto &chunk) { return bool(chunk); })) {
         return NIXL_IN_PROG;
     }
@@ -538,11 +533,11 @@ symmetricRuntime::progressSend(symmetricRequest &request, bool *local_work) {
 }
 
 nixl_status_t
-symmetricRuntime::progress(symmetricRequest &request, bool *local_work) {
+symmetricRuntime::progress(symmetricRequest &request) {
     if (request.operation == NIXL_READ) {
-        return progressRead(request, local_work);
+        return progressRead(request);
     }
-    if (progressSend(request, local_work) == NIXL_IN_PROG) {
+    if (progressSend(request) == NIXL_IN_PROG) {
         return NIXL_IN_PROG;
     }
     if (request.error == NIXL_SUCCESS &&
@@ -576,9 +571,9 @@ symmetricRuntime::progress(symmetricRequest &request, bool *local_work) {
 }
 
 nixl_status_t
-symmetricRuntime::progressRead(symmetricRequest &request, bool *local_work) {
+symmetricRuntime::progressRead(symmetricRequest &request) {
     auto &receive = *request.readReceive;
-    const bool busy = progressReceive(receive, local_work);
+    const bool busy = progressReceive(receive);
     if (receive.error != NIXL_SUCCESS) {
         if (!request.remoteQuiesced && !request.abortRequested) {
             request.abortRequested = true;
@@ -854,7 +849,7 @@ symmetricRuntime::completeReceive(const std::string &peer, uint64_t id, receiveT
 }
 
 bool
-symmetricRuntime::progressReceive(receiveTransfer &request, bool *local_work) {
+symmetricRuntime::progressReceive(receiveTransfer &request) {
     for (auto &chunk : request.active) {
         if (!chunk) {
             continue;
@@ -903,27 +898,18 @@ symmetricRuntime::progressReceive(receiveTransfer &request, bool *local_work) {
             request.pending.pop_front();
         }
     }
-    if (local_work && !*local_work) {
-        *local_work = std::ranges::any_of(request.active, [&request](const auto &chunk) {
-            return chunk &&
-                (chunk->copyStatus == NIXL_IN_PROG || chunk->status == NIXL_IN_PROG ||
-                 (chunk->copyStatus == NIXL_SUCCESS && request.error == NIXL_SUCCESS &&
-                  !request.deleted &&
-                  (chunk->status == NIXL_ERR_NOT_POSTED || chunk->status == NIXL_ERR_NOT_ALLOWED)));
-        });
-    }
     const bool active =
         std::ranges::any_of(request.active, [](const auto &chunk) { return bool(chunk); });
     return active || !request.pending.empty();
 }
 
 bool
-symmetricRuntime::progressPeers(bool *local_work) {
+symmetricRuntime::progressPeers() {
     bool busy = false;
     for (auto it = receiving_.begin(); it != receiving_.end();) {
         auto &[key, request_ptr] = *it;
         auto &request = *request_ptr;
-        const bool receiving = progressReceive(request, local_work);
+        const bool receiving = progressReceive(request);
         if (!receiving && request.deleted) {
             it = receiving_.erase(it);
             continue;
@@ -937,7 +923,7 @@ symmetricRuntime::progressPeers(bool *local_work) {
     for (auto it = serving_.begin(); it != serving_.end();) {
         auto &[key, request_ptr] = *it;
         auto &request = *request_ptr;
-        const auto status = progressSend(request, local_work);
+        const auto status = progressSend(request);
         if (status == NIXL_IN_PROG) {
             busy = true;
             ++it;

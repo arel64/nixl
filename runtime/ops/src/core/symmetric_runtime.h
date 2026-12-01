@@ -85,13 +85,13 @@ public:
     start(symmetricRequest &request, const std::optional<nixl_blob_t> &notif);
 
     nixl_status_t
-    progress(symmetricRequest &request, bool *local_work);
+    progress(symmetricRequest &request);
 
     void
     receive(const std::string &peer, std::string_view message);
 
     bool
-    progressPeers(bool *local_work);
+    progressPeers();
 
 private:
     using key_t = std::pair<std::string, uint64_t>;
@@ -127,13 +127,13 @@ private:
     startRead(symmetricRequest &request);
 
     nixl_status_t
-    progressRead(symmetricRequest &request, bool *local_work);
+    progressRead(symmetricRequest &request);
 
     nixl_status_t
-    progressSend(symmetricRequest &request, bool *local_work);
+    progressSend(symmetricRequest &request);
 
     bool
-    progressReceive(receiveTransfer &request, bool *local_work);
+    progressReceive(receiveTransfer &request);
 
     nixl_status_t
     send(symmetricRequest &request, sendChunk &chunk);

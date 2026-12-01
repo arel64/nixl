@@ -1192,6 +1192,42 @@ TEST_F(operationsReadTest, ReturnsDecodedAndRawChunksWithIdleResponder) {
     EXPECT_EQ(received_[sender_name], (std::vector<nixl_blob_t>{"read decoded"}));
 }
 
+TEST_F(operationsReadTest, ShutsDownWithActivePeerWork) {
+    target_.operationsProgress = true;
+    ASSERT_NO_FATAL_FAILURE(createPeers(false));
+    ASSERT_NO_FATAL_FAILURE(registerHostBuffers());
+    destination_.fill(0x31);
+    target_.control.holdEncode = 1;
+
+    // Start responder-owned work without creating an initiator request to release.
+    const nixlBasicDesc source{address(destination_), block_bytes, 0};
+    const nixlBasicDesc destination{address(source_), block_bytes, 0};
+    readQuery query{};
+    query.id = 1;
+    query.chunks = 1;
+    query.slotBytes = payload_slot_bytes;
+    query.stride = payload_slot_bytes;
+    query.sourceMem = DRAM_SEG;
+    query.destinationMem = DRAM_SEG;
+    query.codec = "MOCK_CODEC";
+    query.pairs.push_back({source, destination});
+    nixl_opt_args_t ucx;
+    ucx.backends = {sender_.ucx};
+    ASSERT_EQ(sender_.agent->genNotif(target_name, serialize(query), &ucx), NIXL_SUCCESS);
+    const bool started = progressUntil([&] { return target_.control.encodePosts == 1; });
+    if (!started) {
+        target_.control.holdEncode = 0;
+    }
+    ASSERT_TRUE(started);
+
+    // A native child may need to finish during teardown. Let it drain after requesting stop.
+    const std::jthread release_codec([&] {
+        std::this_thread::sleep_for(10ms);
+        target_.control.holdEncode = 0;
+    });
+    target_.operations.reset();
+}
+
 TEST_F(operationsReadTest, DecodeFailureDrainsBothPeersAndIsolatesConcurrentRead) {
     sender_.control.failDecode = 1;
     sender_.control.holdDecode = true;
