@@ -111,6 +111,7 @@ nvcomp_engine_dep = declare_dependency(
 
 nvcomp_backend_lib = shared_library('NVCOMP',
     'nvcomp_plugin.cpp',
+    objects: nvcomp_codec_lib.extract_objects('nvcomp_kernels.cu'),
     include_directories: [nixl_inc_dirs, utils_inc_dirs],
     dependencies: nvcomp_engine_dep,
     link_language: 'cuda',
