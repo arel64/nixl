@@ -25,3 +25,27 @@ prepared transfer. Set `op_xfer_t{.skipDescMerge = true}` to preserve those
 pairs. A post-time notification overrides the creation-time notification
 when present, including an empty message. Call `getNotifs` on the operations
 agent to poll for application notifications.
+
+## Symmetric compressed WRITE
+
+Attach the operations agent on both peers before exchanging metadata and
+use the same build on both sides. Configure UCX on each core agent
+and supply the codec handles to the operations agent. Use the operation
+list `{compress, op_xfer_t, decompress}`. Request creation checks every
+codec step against the selected backend instance's `supported_ops`.
+Codec pipelines preserve the selected descriptor pairs.
+
+Alternative codecs receive their own parameters as newline-separated
+`key=value` records. Keys must be nonempty and contain neither `=` nor
+newlines. Values can contain `=` and must fit in a single record.
+
+An encode failure sends the original chunk bytes. Successful WRITEs
+complete after the target reports that decoding has finished. Enable
+`captureTelemetry` on the encoding core agent to measure encoded chunks.
+When driving progress from the application, poll notifications on both
+peers.
+
+If a payload send fails, the sender drains its outstanding work and
+returns the transport error. The target can still be writing or decoding
+earlier chunks. Destination reuse after a transport error requires
+coordination outside this API.

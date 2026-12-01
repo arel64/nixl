@@ -165,7 +165,7 @@ operations_test_inc = []
 operations_test_plugins = []
 if get_option('build_nixl_operations') and ucx_dep.found() and is_variable('ucx_backend_interface')
     gtest_sources += nixl_operations_test_sources
-    operations_test_inc += include_directories('.')
+    operations_test_inc += [include_directories('.'), nixl_operations_utils_inc]
     operations_test_plugins += mock_codec_plugin
     operations_test_deps += nixl_operations_dep
     if is_variable('nvcomp_backend_lib')

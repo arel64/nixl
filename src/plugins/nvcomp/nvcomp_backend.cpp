@@ -119,6 +119,7 @@ struct nixlNvcompEngine::initConfig {
         }
         advertised = getPluginParams();
         advertised.at(stream_key) = std::move(value);
+        advertised.emplace("telemetry_capture_enabled", params.enableTelemetry_ ? "true" : "false");
     }
 
     const nixlBackendInitParams *

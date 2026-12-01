@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace mocks {
 
@@ -28,6 +29,9 @@ struct codecControl {
     std::atomic<size_t> holdDecodeAttempt{0};
     std::atomic<size_t> holdEncode{0};
     std::atomic<size_t> encodePosts{0};
+    std::atomic<size_t> encodePrepares{0};
+    size_t failEncodePrepare = 0;
+    std::string_view expectedCustomParam;
     std::atomic<size_t> decodePosts{0};
     std::atomic<size_t> decodePrepares{0};
     std::atomic<size_t> decodeRefusals{0};

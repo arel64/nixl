@@ -43,13 +43,28 @@ namespace {
     };
 
     class mockCodec : public nixlBackendEngine {
-    public:
-        explicit mockCodec(const nixlBackendInitParams *params)
-            : nixlBackendEngine(params, nixl_backend_capability_t::LOCAL),
-              control_(*reinterpret_cast<codecControl *>(
-                  std::stoull(params->customParams->at("control")))) {
+        struct initConfig {
+            explicit initConfig(const nixlBackendInitParams &source)
+                : params(source),
+                  advertised(*source.customParams) {
+                advertised.insert_or_assign("telemetry_capture_enabled",
+                                            params.enableTelemetry_ ? "true" : "false");
+                params.customParams = &advertised;
+            }
+
+            nixlBackendInitParams params;
+            nixl_b_params_t advertised;
+        };
+
+        explicit mockCodec(const initConfig &config)
+            : nixlBackendEngine(&config.params, nixl_backend_capability_t::LOCAL),
+              control_(
+                  *reinterpret_cast<codecControl *>(std::stoull(config.advertised.at("control")))) {
             (void)setInitParam("supported_ops", default_supported_ops);
         }
+
+    public:
+        explicit mockCodec(const nixlBackendInitParams *params) : mockCodec(initConfig(*params)) {}
 
         bool
         isTransformingData() const override {
@@ -113,13 +128,22 @@ namespace {
                  const nixl_opt_b_args_t *opts) const override {
             if (local.getType() != DRAM_SEG || remote.getType() != DRAM_SEG ||
                 local.descCount() != 1 || remote.descCount() != 1 ||
-                local[0].len != remote[0].len || local[0].len < 2 || !opts ||
-                (!opts->customParam.empty() && opts->customParam != "data_type=UCHAR\n" &&
-                 opts->customParam != "data_type=UCHAR\ncompression_algorithm=ANS\n")) {
+                local[0].len != remote[0].len || local[0].len < 2 || !opts) {
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            const auto &parameters = opts->customParam;
+            const bool valid = !control_.expectedCustomParam.empty() ?
+                parameters == control_.expectedCustomParam :
+                parameters.empty() || parameters == "data_type=UCHAR\n" ||
+                    parameters == "data_type=UCHAR\ncompression_algorithm=ANS\n" ||
+                    parameters == "compression_algorithm=ANS\ndata_type=UCHAR\n";
+            if (!valid) {
                 return NIXL_ERR_INVALID_PARAM;
             }
             if (op == NIXL_READ) {
                 ++control_.decodePrepares;
+            } else if (++control_.encodePrepares == control_.failEncodePrepare) {
+                return NIXL_ERR_BACKEND;
             }
             auto request = std::make_unique<codecRequest>(op, local[0], remote[0]);
             handle = request.release();

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 #include "nixl_operations_agent.h"
-#include "codec_options.h"
+#include "write_runtime.h"
 
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
@@ -46,7 +46,6 @@ constexpr size_t payload_bytes = payload_slot_bytes * payload_slots;
 constexpr size_t host_alignment = 4096;
 constexpr size_t header_slot_bytes = 64 * 1024;
 constexpr size_t header_slots = 64;
-constexpr std::string_view operations_prefix = "_NIXLS_";
 
 void
 checkStatus(nixl_status_t status, std::string_view action) {
@@ -72,8 +71,8 @@ currentDevice() {
 using allocation_t = std::unique_ptr<void, void (*)(void *)>;
 
 allocation_t
-allocateHost(size_t bytes) {
-    allocation_t memory(std::aligned_alloc(host_alignment, bytes), std::free);
+allocateHost(size_t bytes, size_t alignment = host_alignment) {
+    allocation_t memory(std::aligned_alloc(alignment, bytes), std::free);
     if (!memory) {
         throw std::runtime_error("Allocate operations host pool");
     }
@@ -93,12 +92,14 @@ public:
                      nixl_mem_t mem,
                      size_t bytes,
                      uint64_t device,
-                     allocation_t allocation)
+                     allocation_t allocation,
+                     size_t alignment = 1)
         : agent_(agent),
           memory_(std::move(allocation)),
           registration_(mem) {
-        registration_.addDesc(
-            nixlBlobDesc{reinterpret_cast<uintptr_t>(memory_.get()), bytes, device});
+        const auto base = reinterpret_cast<uintptr_t>(memory_.get());
+        const auto aligned = base + (alignment - base % alignment) % alignment;
+        registration_.addDesc(nixlBlobDesc{aligned, bytes, device});
         checkStatus(agent_.registerMem(registration_), "Register operations pool");
     }
 
@@ -118,6 +119,11 @@ public:
     [[nodiscard]] nixl_mem_t
     memType() const noexcept {
         return registration_.getType();
+    }
+
+    [[nodiscard]] const nixlBasicDesc &
+    descriptor() const noexcept {
+        return registration_[0];
     }
 
     void
@@ -153,6 +159,8 @@ readCodecs(nixlAgent &agent, const nixlOperationsAgentConfig &cfg) {
         if (!validCodecRequirements(codec.params)) {
             throw std::runtime_error("Invalid operations codec requirements for " + type);
         }
+        const auto capture = codec.params.find("telemetry_capture_enabled");
+        codec.captureTelemetry = capture != codec.params.end() && capture->second == "true";
         codecs.emplace(type, std::move(codec));
     }
     return codecs;
@@ -183,6 +191,20 @@ configuredAgent(const nixlOperationsAgentConfig &cfg) {
 bool
 validOperation(nixl_xfer_op_t operation) {
     return operation == NIXL_WRITE || operation == NIXL_READ;
+}
+
+bool
+symmetricWrite(nixl_xfer_op_t operation, const nixl_operations_opt_args_t &args) {
+    if (operation != NIXL_WRITE || args.ops.size() != 3 ||
+        !std::holds_alternative<op_xfer_t>(args.ops[1].op) || args.ops[1].backendCfg) {
+        return false;
+    }
+    const auto &encode = args.ops.front().op;
+    const auto &decode = args.ops.back().op;
+    return (std::holds_alternative<compression::op_compress_lossless_t>(encode) &&
+            std::holds_alternative<compression::op_decompress_lossless_t>(decode)) ||
+        (std::holds_alternative<compression::op_compress_lossy_t>(encode) &&
+         std::holds_alternative<compression::op_decompress_lossy_t>(decode));
 }
 
 nixl_status_t
@@ -219,12 +241,53 @@ public:
     nixlDlistH *inner = nullptr;
 };
 
+namespace {
+
+nixl_xfer_dlist_t
+selectDescriptors(const nixlOperationsDlistH &list, std::span<const int> indices) {
+    return std::visit(
+        [&](const auto &descs) {
+            nixl_xfer_dlist_t selected(descs.getType());
+            selected.reserve(indices.size());
+            for (const auto index : indices) {
+                if (index < 0) {
+                    selected.clear();
+                    break;
+                }
+                size_t offset = static_cast<size_t>(index);
+                if constexpr (std::is_same_v<std::decay_t<decltype(descs)>, nixl_xfer_dlist_t>) {
+                    if (offset >= static_cast<size_t>(descs.descCount())) {
+                        selected.clear();
+                        break;
+                    }
+                    selected.addDesc(descs[offset]);
+                } else {
+                    for (const auto &run : descs) {
+                        if (offset < run.count) {
+                            selected.addDesc({run.addr + offset * run.stride, run.len, run.devId});
+                            break;
+                        }
+                        offset -= run.count;
+                    }
+                }
+            }
+            if (static_cast<size_t>(selected.descCount()) != indices.size()) {
+                selected.clear();
+            }
+            return selected;
+        },
+        list.descriptors);
+}
+
+} // namespace
+
 class nixlOperationsXferReqH {
 public:
     explicit nixlOperationsXferReqH(const nixlOperationsAgentData &owner) : owner(owner) {}
 
     const nixlOperationsAgentData &owner;
     nixlXferReqH *inner = nullptr;
+    std::unique_ptr<writeRequest> write;
     nixl_status_t status = NIXL_ERR_NOT_POSTED;
     bool posted = false;
 };
@@ -236,13 +299,30 @@ public:
           codecs_(readCodecs(agent, cfg)),
           name_(localName(agent)),
           device_(currentDevice()),
-          hostPayload_(agent, DRAM_SEG, payload_bytes, 0, allocateHost(payload_bytes)),
-          gpuPayload_(agent, VRAM_SEG, payload_bytes, device_, allocateDevice(payload_bytes)),
+          hostPayload_(agent,
+                       DRAM_SEG,
+                       payload_bytes,
+                       0,
+                       allocateHost(payload_bytes,
+                                    std::max(host_alignment, payloadAlignment(codecs_, DRAM_SEG)))),
+          gpuPayloadAlignment_(payloadAlignment(codecs_, VRAM_SEG)),
+          gpuPayload_(agent,
+                      VRAM_SEG,
+                      payload_bytes,
+                      device_,
+                      allocateDevice(payload_bytes + gpuPayloadAlignment_ - 1),
+                      gpuPayloadAlignment_),
           storageHeaders_(agent,
                           DRAM_SEG,
                           header_slots * header_slot_bytes,
                           0,
-                          allocateHost(header_slots * header_slot_bytes)) {
+                          allocateHost(header_slots * header_slot_bytes)),
+          writes_(agent,
+                  codecs_,
+                  name_,
+                  hostPayload_.descriptor(),
+                  gpuPayload_.descriptor(),
+                  storageHeaders_.descriptor()) {
         for (const auto &[type, codec] : codecs_) {
             for (const registeredRegion *pool : {&hostPayload_, &gpuPayload_}) {
                 if (std::ranges::find(codec.mems, pool->memType()) != codec.mems.end()) {
@@ -291,6 +371,20 @@ public:
     }
 
     nixl_status_t
+    prepareWrite(const nixl_xfer_dlist_t &local,
+                 const nixl_xfer_dlist_t &remote,
+                 const std::string &peer,
+                 const nixl_operations_opt_args_t &params,
+                 nixlOperationsXferReqH &request) const {
+        auto write = std::make_unique<writeRequest>();
+        const auto status = writes_.prepare(local, remote, peer, params, *write);
+        if (status == NIXL_SUCCESS) {
+            request.write = std::move(write);
+        }
+        return status;
+    }
+
+    nixl_status_t
     post(nixlOperationsXferReqH &request, const std::optional<nixl_blob_t> &notif) {
         const std::lock_guard lock(requestMutex_);
         if (request.posted) {
@@ -301,9 +395,13 @@ public:
         activeRequests_.push_back(&request);
         request.posted = true;
         try {
-            nixl_opt_args_t opts;
-            opts.notif = notif;
-            request.status = agent.postXferReq(request.inner, notif ? &opts : nullptr);
+            if (request.write) {
+                request.status = writes_.start(*request.write, notif);
+            } else {
+                nixl_opt_args_t opts;
+                opts.notif = notif;
+                request.status = agent.postXferReq(request.inner, notif ? &opts : nullptr);
+            }
         }
         catch (...) {
             activeRequests_.pop_back();
@@ -329,7 +427,17 @@ public:
     [[nodiscard]] nixl_status_t
     getTelemetry(const nixlOperationsXferReqH &request, nixl_xfer_telem_t &telemetry) const {
         const std::lock_guard lock(requestMutex_);
-        return agent.getXferTelemetry(request.inner, telemetry);
+        if (!request.write) {
+            return agent.getXferTelemetry(request.inner, telemetry);
+        }
+        if (!request.write->capture) {
+            return NIXL_ERR_NO_TELEMETRY;
+        }
+        if (request.status != NIXL_SUCCESS) {
+            return request.status;
+        }
+        telemetry = request.write->telemetry;
+        return NIXL_SUCCESS;
     }
 
     nixl_status_t
@@ -338,16 +446,12 @@ public:
         if (request.status == NIXL_IN_PROG) {
             return NIXL_ERR_REPOST_ACTIVE;
         }
-        return agent.releaseXferReq(request.inner);
+        return request.write ? NIXL_SUCCESS : agent.releaseXferReq(request.inner);
     }
 
     void
     progressOnCaller() {
         if (!progressThread_.joinable()) {
-            {
-                const std::lock_guard lock(queueMutex_);
-                notifications_.clear(); // Plain transfers have no protocol messages.
-            }
             progressRequests();
         }
     }
@@ -356,13 +460,23 @@ public:
 
 private:
     bool
-    progressRequests() {
+    progressRequests(bool *local_work = nullptr) {
         const std::lock_guard lock(requestMutex_);
-        std::erase_if(activeRequests_, [this](auto *request) {
-            request->status = agent.getXferStatus(request->inner);
+        decltype(notifications_) messages;
+        {
+            const std::lock_guard queue_lock(queueMutex_);
+            messages.swap(notifications_);
+        }
+        for (const auto &[sender, message] : messages) {
+            writes_.receive(sender, message);
+        }
+        const bool receiving = writes_.progressReceives(local_work);
+        std::erase_if(activeRequests_, [this, local_work](auto *request) {
+            request->status = request->write ? writes_.progress(*request->write, local_work) :
+                                               agent.getXferStatus(request->inner);
             return request->status != NIXL_IN_PROG;
         });
-        return !activeRequests_.empty();
+        return receiving || !activeRequests_.empty();
     }
 
     void
@@ -385,19 +499,30 @@ private:
         using namespace std::chrono_literals;
         const auto has_work = [this] { return requestsPosted_ || !notifications_.empty(); };
         bool active = false;
+        bool local_work = false;
         while (!stop.stop_requested()) {
             {
                 std::unique_lock lock(queueMutex_);
-                if (active) {
+                if (active && local_work) {
+                    const auto deadline = std::chrono::steady_clock::now() + 5us;
+                    while (!stop.stop_requested() && !has_work()) {
+                        lock.unlock();
+                        const bool expired = std::chrono::steady_clock::now() >= deadline;
+                        lock.lock();
+                        if (expired) {
+                            break;
+                        }
+                    }
+                } else if (active) {
                     queueChanged_.wait_for(lock, stop, 100us, has_work);
                 } else {
                     queueChanged_.wait(lock, stop, has_work);
                 }
                 requestsPosted_ = false;
-                notifications_.clear(); // Plain transfers have no protocol messages.
             }
             if (!stop.stop_requested()) {
-                active = progressRequests();
+                local_work = false;
+                active = progressRequests(&local_work);
             }
         }
     }
@@ -406,8 +531,10 @@ private:
     const std::string name_;
     const int device_;
     const registeredRegion hostPayload_;
+    const size_t gpuPayloadAlignment_;
     const registeredRegion gpuPayload_;
     const registeredRegion storageHeaders_;
+    writeRuntime writes_;
 
     mutable std::mutex requestMutex_;
     std::vector<nixlOperationsXferReqH *> activeRequests_;
@@ -483,20 +610,45 @@ nixlOperationsAgent::makeXferReq(const nixl_xfer_op_t &operation,
     }
     nixl_opt_args_t opts;
     const auto validation = plainOptions(extra_params, opts);
-    if (validation != NIXL_SUCCESS) {
+    const bool plain = validation == NIXL_SUCCESS;
+    if (!plain && !symmetricWrite(operation, *extra_params)) {
         return validation;
     }
-    if (extra_params) {
-        opts.skipDescMerge = std::get<op_xfer_t>(extra_params->ops.front().op).skipDescMerge;
-    }
+
     auto request = std::make_unique<nixlOperationsXferReqH>(*data_);
-    const auto status = data_->agent.makeXferReq(operation,
-                                                 *local_side->inner,
-                                                 local_indices,
-                                                 *remote_side->inner,
-                                                 remote_indices,
-                                                 request->inner,
-                                                 &opts);
+    nixl_status_t status;
+    if (plain) {
+        if (extra_params) {
+            opts.skipDescMerge = std::get<op_xfer_t>(extra_params->ops.front().op).skipDescMerge;
+        }
+        status = data_->agent.makeXferReq(operation,
+                                          *local_side->inner,
+                                          local_indices,
+                                          *remote_side->inner,
+                                          remote_indices,
+                                          request->inner,
+                                          &opts);
+    } else {
+        const auto local = selectDescriptors(*local_side, local_indices);
+        const auto remote = selectDescriptors(*remote_side, remote_indices);
+        status =
+            data_->prepareWrite(local, remote, remote_side->agentName, *extra_params, *request);
+        if (status == NIXL_SUCCESS) {
+            // Use the original lists to validate metadata and transport coverage for a raw send.
+            opts.customParam = extra_params->customParam;
+            nixlXferReqH *check = nullptr;
+            status = data_->agent.makeXferReq(operation,
+                                              *local_side->inner,
+                                              local_indices,
+                                              *remote_side->inner,
+                                              remote_indices,
+                                              check,
+                                              &opts);
+            if (status == NIXL_SUCCESS) {
+                status = data_->agent.releaseXferReq(check);
+            }
+        }
+    }
     if (status == NIXL_SUCCESS) {
         req_hndl = request.release();
     }
@@ -516,12 +668,15 @@ nixlOperationsAgent::createXferReq(const nixl_xfer_op_t &operation,
     }
     nixl_opt_args_t opts;
     const auto validation = plainOptions(extra_params, opts);
-    if (validation != NIXL_SUCCESS) {
+    const bool plain = validation == NIXL_SUCCESS;
+    if (!plain && !symmetricWrite(operation, *extra_params)) {
         return validation;
     }
     auto request = std::make_unique<nixlOperationsXferReqH>(*data_);
-    const auto status = data_->agent.createXferReq(
-        operation, local_descs, remote_descs, remote_agent, request->inner, &opts);
+    const auto status = plain ?
+        data_->agent.createXferReq(
+            operation, local_descs, remote_descs, remote_agent, request->inner, &opts) :
+        data_->prepareWrite(local_descs, remote_descs, remote_agent, *extra_params, *request);
     if (status == NIXL_SUCCESS) {
         req_hndl = request.release();
     }

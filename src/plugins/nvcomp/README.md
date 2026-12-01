@@ -33,6 +33,9 @@ different requirement, its exact value is reported as `alignment_bytes.<dtype>` 
 The instance reports its effective stream as a decimal integer. Pass the map from
 `getPluginParams` directly to `createBackend`, or set its `cuda_stream` entry first.
 
+The instance also reports the core agent's effective capture setting in the read-only
+`telemetry_capture_enabled` parameter. Plugin discovery omits this instance value.
+
 Omit `cuda_stream` or pass an empty value to create an owned nonblocking stream on the current
 device. To borrow a stream, pass `std::to_string(reinterpret_cast<uintptr_t>(stream))` and keep it
 alive through backend destruction. Decimal `0` borrows the current device's shared legacy default
