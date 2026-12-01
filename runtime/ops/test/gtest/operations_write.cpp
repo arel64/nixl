@@ -19,9 +19,10 @@
 #include "mocks/gmock_engine.h"
 #include "mocks/mock_codec.h"
 #include "nixl_operations_agent.h"
-#include "write_wire.h"
+#include "symmetric_wire.h"
 
 #include <cuda_runtime_api.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -30,7 +31,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <optional>
 #include <stdexcept>
 #include <memory>
 #include <thread>
@@ -45,13 +45,15 @@ constexpr char sender_name[] = "write-sender";
 constexpr char target_name[] = "write-target";
 
 struct writePeer {
+    std::unique_ptr<testing::NiceMock<mocks::GMockBackendEngine>> transportObserver;
     mocks::codecControl control;
     std::unique_ptr<nixlAgent> agent;
     std::unique_ptr<nixlOperationsAgent> operations;
     nixlBackendH *ucx = nullptr;
     nixlBackendH *codec = nullptr;
     bool capture = true;
-    bool threaded = false;
+    bool transportProgress = true;
+    bool operationsProgress = false;
     std::string supportedOps = "compress_lossless,decompress_lossless";
 };
 
@@ -77,7 +79,7 @@ protected:
                size_t granularity = 16) {
         nixlAgentConfig core;
         core.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
-        core.useProgThread = true;
+        core.useProgThread = peer.transportProgress;
         core.captureTelemetry = peer.capture;
         peer.agent = std::make_unique<nixlAgent>(name, core);
         ASSERT_EQ(peer.agent->createBackend("UCX", {}, peer.ucx), NIXL_SUCCESS);
@@ -97,11 +99,25 @@ protected:
                       NIXL_SUCCESS);
         }
         if (attach) {
-            peer.operations = std::make_unique<nixlOperationsAgent>(nixlOperationsAgentConfig{
-                .agent = peer.agent.get(),
-                .useProgThread = peer.threaded,
-                .backends = {{real_codec ? "NVCOMP" : "MOCK_CODEC", peer.codec}}});
+            attachPeer(peer, real_codec);
         }
+    }
+
+    static void
+    attachPeer(writePeer &peer, bool real_codec = false) {
+        peer.operations = std::make_unique<nixlOperationsAgent>(nixlOperationsAgentConfig{
+            .agent = peer.agent.get(),
+            .useProgThread = peer.operationsProgress,
+            .backends = {{real_codec ? "NVCOMP" : "MOCK_CODEC", peer.codec}}});
+    }
+
+    static void
+    createTransportObserver(writePeer &peer, nixlBackendH *&handle) {
+        peer.transportObserver = std::make_unique<testing::NiceMock<mocks::GMockBackendEngine>>();
+        nixl_b_params_t params;
+        peer.transportObserver->SetToParams(params);
+        ASSERT_EQ(peer.agent->createBackend(gtest::GetMockBackendName(), params, handle),
+                  NIXL_SUCCESS);
     }
 
     void
@@ -153,6 +169,10 @@ protected:
     progressUntil(Condition condition) {
         const auto deadline = std::chrono::steady_clock::now() + 10s;
         do {
+            if (sender_.operations) {
+                nixl_notifs_t incoming;
+                EXPECT_EQ(sender_.operations->getNotifs(incoming), NIXL_SUCCESS);
+            }
             EXPECT_EQ(target_.operations->getNotifs(received_), NIXL_SUCCESS);
             if (condition()) {
                 return true;
@@ -187,6 +207,21 @@ protected:
                   NIXL_SUCCESS);
     }
 
+    void
+    makeRead(size_t first,
+             size_t count,
+             nixlOperationsXferReqH *&request,
+             const nixl_operations_opt_args_t &args) {
+        nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+        for (size_t i = first; i < first + count; ++i) {
+            local.addDesc({address(source_) + i * block_bytes, block_bytes, 0});
+            remote.addDesc({address(destination_) + i * block_bytes, block_bytes, 0});
+        }
+        ASSERT_EQ(sender_.operations->createXferReq(
+                      NIXL_READ, local, remote, target_name, request, &args),
+                  NIXL_SUCCESS);
+    }
+
     template<size_t N>
     static uintptr_t
     address(const std::array<uint8_t, N> &buffer) {
@@ -213,7 +248,6 @@ protected:
     using device_buffer_t = std::unique_ptr<void, decltype(&cudaFree)>;
     device_buffer_t gpuSource_{nullptr, cudaFree};
     device_buffer_t gpuDestination_{nullptr, cudaFree};
-    std::optional<testing::NiceMock<mocks::GMockBackendEngine>> transport_;
     writePeer sender_, target_;
     nixl_notifs_t received_;
 };
@@ -357,14 +391,10 @@ TEST_F(operationsWriteTest, DiscardsPreparedFinalPayloadWhenPriorPutFails) {
 
     env_.addVar("UCX_TLS", "self,tcp,cuda_copy");
     ASSERT_NO_FATAL_FAILURE(createPeer(sender_, sender_name, false, false));
-    auto &transport = transport_.emplace();
-    nixl_b_params_t params;
-    transport.SetToParams(params);
     nixlBackendH *backend = nullptr;
-    ASSERT_EQ(sender_.agent->createBackend(gtest::GetMockBackendName(), params, backend),
-              NIXL_SUCCESS);
-    sender_.operations = std::make_unique<nixlOperationsAgent>(nixlOperationsAgentConfig{
-        .agent = sender_.agent.get(), .backends = {{"MOCK_CODEC", sender_.codec}}});
+    ASSERT_NO_FATAL_FAILURE(createTransportObserver(sender_, backend));
+    attachPeer(sender_);
+    auto &transport = *sender_.transportObserver;
 
     // Only the mock transport can reach the destination. The codecs still run normally.
     nixl_opt_args_t mock_only;
@@ -578,7 +608,7 @@ TEST_F(operationsWriteTest, ReplaysEarlyPostedAfterStart) {
         return !replies.empty();
     }));
     ASSERT_EQ(replies[target_name].size(), 1u);
-    const auto reply = parseWriteMessage(replies[target_name].front());
+    const auto reply = parseSymmetricMessage(replies[target_name].front());
     ASSERT_TRUE(reply);
     const auto *done = std::get_if<writeDone>(&*reply);
     ASSERT_NE(done, nullptr);
@@ -774,7 +804,7 @@ TEST_F(operationsWriteTest, ChecksEncodedDestinationBeforeCopyInAndRejectsSlotMi
             return !message.empty();
         }));
         ASSERT_EQ(message[target_name].size(), 1u);
-        const auto reply = parseWriteMessage(message[target_name][0]);
+        const auto reply = parseSymmetricMessage(message[target_name][0]);
         ASSERT_TRUE(reply);
         const auto *done = std::get_if<writeDone>(&*reply);
         ASSERT_NE(done, nullptr);
@@ -810,12 +840,444 @@ TEST_F(operationsWriteTest, ChecksEncodedDestinationBeforeCopyInAndRejectsSlotMi
     EXPECT_EQ(target_.control.decodePosts, 1u);
 }
 
+class operationsReadTest : public operationsWriteTest {
+protected:
+    void
+    checkFirstRawRead(bool capture) {
+        env_.unsetVar("NIXL_TELEMETRY_ENABLE");
+        sender_.capture = capture;
+        target_.capture = capture;
+        target_.control.failEncodePost = 1;
+        const gtest::LogIgnoreGuard encode_post("MOCK_CODEC.*failed to post the transfer");
+        ASSERT_NO_FATAL_FAILURE(createPeers());
+        ASSERT_NO_FATAL_FAILURE(registerHostBuffers());
+        source_.fill(0xa5);
+        destination_.fill(0x31);
+
+        nixlOperationsXferReqH *request = nullptr;
+        ASSERT_NO_FATAL_FAILURE(makeRead(0, 1, request, options()));
+        nixl_xfer_telem_t telemetry{};
+        telemetry.totalBytes = 17;
+        EXPECT_EQ(sender_.operations->getXferStatus(request), NIXL_ERR_NOT_POSTED);
+        EXPECT_EQ(sender_.operations->getXferTelemetry(request, telemetry),
+                  capture ? NIXL_ERR_NOT_POSTED : NIXL_ERR_NO_TELEMETRY);
+        ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+        EXPECT_EQ(sender_.operations->getXferStatus(request), NIXL_IN_PROG);
+        EXPECT_EQ(sender_.operations->getXferTelemetry(request, telemetry),
+                  capture ? NIXL_IN_PROG : NIXL_ERR_NO_TELEMETRY);
+        EXPECT_EQ(telemetry.totalBytes, 17u);
+        ASSERT_EQ(await(request), NIXL_SUCCESS);
+        EXPECT_EQ(target_.control.encodePosts, 1u);
+        EXPECT_EQ(sender_.control.decodePrepares, 0u);
+        EXPECT_TRUE(
+            std::equal(source_.begin(), source_.begin() + block_bytes, destination_.begin()));
+        EXPECT_EQ(sender_.operations->getXferTelemetry(request, telemetry),
+                  capture ? NIXL_SUCCESS : NIXL_ERR_NO_TELEMETRY);
+        EXPECT_EQ(telemetry.totalBytes, capture ? block_bytes : size_t{17});
+        ASSERT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    }
+};
+
+TEST_F(operationsReadTest, ReportsWireBytesOnFirstAllRawRead) {
+    ASSERT_NO_FATAL_FAILURE(checkFirstRawRead(true));
+}
+
+TEST_F(operationsReadTest, FirstAllRawReadCompletesWithCaptureDisabled) {
+    ASSERT_NO_FATAL_FAILURE(checkFirstRawRead(false));
+}
+
+TEST_F(operationsReadTest, PreparedReadUsesResponderTransportWithManualProgress) {
+    sender_.transportProgress = false;
+    target_.transportProgress = false;
+    ASSERT_NO_FATAL_FAILURE(createPeers());
+    nixlBackendH *sender_observer = nullptr, *target_observer = nullptr;
+    const gtest::LogIgnoreGuard observer_warning("does not support notification callbacks");
+    ASSERT_NO_FATAL_FAILURE(createTransportObserver(sender_, sender_observer));
+    ASSERT_NO_FATAL_FAILURE(createTransportObserver(target_, target_observer));
+    using testing::_;
+    EXPECT_CALL(*sender_.transportObserver, prepXfer(NIXL_READ, _, _, _, _, _)).Times(0);
+
+    const nixlBasicDesc source_desc(address(source_), source_.size(), 0);
+    const nixlBasicDesc target_desc(address(destination_), destination_.size(), 0);
+    nixl_opt_args_t local_registration;
+    local_registration.backends = {sender_observer, sender_.codec};
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(sender_, source_desc, DRAM_SEG, &local_registration));
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(target_, target_desc, DRAM_SEG));
+    source_.fill(0xa5);
+    destination_.fill(0x31);
+
+    constexpr size_t offset = 8;
+    constexpr size_t length = 12;
+    const std::array indices{0};
+    nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+    local.addDesc({address(source_) + offset, length, 0});
+    remote.addDesc({address(destination_) + offset, length, 0});
+    nixlOperationsDlistH *local_list = nullptr, *remote_list = nullptr;
+    // Capture a local prepared list in which the observer is the only data transport.
+    ASSERT_EQ(sender_.operations->prepXferDlist(local, local_list), NIXL_SUCCESS);
+    nixl_opt_args_t incoming_write;
+    incoming_write.backends = {sender_.ucx};
+    incoming_write.includeConnInfo = true;
+    ASSERT_NO_FATAL_FAILURE(registerBuffer(sender_, source_desc, DRAM_SEG, &incoming_write));
+    ASSERT_NO_FATAL_FAILURE(loadPeer(sender_, target_, target_name));
+    ASSERT_EQ(sender_.operations->prepXferDlist(target_name, remote, remote_list), NIXL_SUCCESS);
+
+    // Give the responder only the UCX registration for its payload WRITEs.
+    nixl_reg_dlist_t exposed(DRAM_SEG);
+    exposed.addDesc(nixlBlobDesc(source_desc, {}));
+    nixl_blob_t metadata;
+    ASSERT_EQ(sender_.agent->getLocalPartialMD(exposed, metadata, &incoming_write), NIXL_SUCCESS);
+    std::string loaded;
+    ASSERT_EQ(target_.agent->loadRemoteMD(metadata, loaded), NIXL_SUCCESS);
+    ASSERT_EQ(loaded, sender_name);
+
+    auto args = options(true);
+    nixlOperationsXferReqH *request = nullptr;
+    const auto prepare = [&] {
+        return sender_.operations->makeXferReq(
+            NIXL_READ, local_list, indices, remote_list, indices, request, &args);
+    };
+
+    ASSERT_EQ(prepare(), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    ASSERT_EQ(await(request), NIXL_SUCCESS);
+    EXPECT_EQ(sender_.control.decodePosts, 1u);
+    EXPECT_TRUE(std::equal(source_.begin() + offset,
+                           source_.begin() + offset + length,
+                           destination_.begin() + offset));
+    ASSERT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    source_.fill(0xa5);
+    args.notif = "read completed";
+
+    // Only the responder's encoded staging buffer loses UCX coverage. Both
+    // user buffers and the RREQ notification still have a working UCX path.
+    nixl_opt_args_t ucx_only;
+    ucx_only.backends = {target_.ucx};
+    ASSERT_NE(target_.control.payload, 0u);
+    nixl_reg_dlist_t pool(DRAM_SEG);
+    pool.addDesc({target_.control.payload, 8 * payload_slot_bytes, 0});
+    ASSERT_EQ(target_.agent->deregisterMem(pool, &ucx_only), NIXL_SUCCESS);
+    const gtest::LogIgnoreGuard transport_submit(
+        "no specified or potential backend had the required");
+    const gtest::LogIgnoreGuard encode_post("MOCK_CODEC.*failed to post the transfer");
+
+    ASSERT_EQ(prepare(), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    ASSERT_EQ(await(request), NIXL_ERR_NOT_FOUND);
+    ASSERT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    EXPECT_EQ(target_.control.encodePosts, 2u);
+    EXPECT_EQ(source_[offset], 0xa5);
+    EXPECT_TRUE(received_.empty());
+
+    target_.control.failEncodePost = 3;
+    ASSERT_EQ(prepare(), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releasedDlistH(local_list), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releasedDlistH(remote_list), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->postXferReq(request, nixl_blob_t{}), NIXL_IN_PROG);
+    ASSERT_EQ(await(request), NIXL_SUCCESS);
+    EXPECT_TRUE(std::equal(source_.begin() + offset,
+                           source_.begin() + offset + length,
+                           destination_.begin() + offset));
+    EXPECT_EQ(source_[offset - 1], 0xa5);
+    EXPECT_EQ(source_[offset + length], 0xa5);
+    EXPECT_EQ(target_.control.encodePosts, 3u);
+    EXPECT_EQ(sender_.control.decodePrepares, 1u);
+    EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    ASSERT_TRUE(progressUntil([&] { return !received_.empty(); }));
+    EXPECT_EQ(received_[sender_name], (std::vector<nixl_blob_t>{nixl_blob_t{}}));
+
+    ASSERT_EQ(target_.agent->registerMem(pool, &ucx_only), NIXL_SUCCESS);
+
+    // These observer registrations cover user buffers only. Remove them before pool teardown.
+    nixl_opt_args_t observer_only;
+    observer_only.backends = {sender_observer};
+    ASSERT_EQ(sender_.agent->deregisterMem(exposed, &observer_only), NIXL_SUCCESS);
+    observer_only.backends = {target_observer};
+    exposed[0] = nixlBlobDesc(target_desc, {});
+    ASSERT_EQ(target_.agent->deregisterMem(exposed, &observer_only), NIXL_SUCCESS);
+}
+
+TEST_F(operationsReadTest, PostsFinalPayloadWithPriorPutOutstanding) {
+    using testing::_;
+
+    sender_.transportProgress = false;
+    target_.transportProgress = false;
+    ASSERT_NO_FATAL_FAILURE(createPeer(sender_, sender_name, false, false));
+    ASSERT_NO_FATAL_FAILURE(createPeer(target_, target_name, false, false));
+    nixlBackendH *sender_observer = nullptr, *target_observer = nullptr;
+    ASSERT_NO_FATAL_FAILURE(createTransportObserver(sender_, sender_observer));
+    ASSERT_NO_FATAL_FAILURE(createTransportObserver(target_, target_observer));
+    attachPeer(sender_);
+    attachPeer(target_);
+
+    // The responder must use the mock transport for the destination buffer.
+    nixl_opt_args_t mock_only;
+    mock_only.backends = {sender_observer};
+    ASSERT_NO_FATAL_FAILURE(registerHostBuffers(&mock_only));
+
+    size_t posts = 0;
+    auto payload_status = NIXL_IN_PROG;
+    auto &transport = *target_.transportObserver;
+    ON_CALL(transport, postXfer(NIXL_WRITE, _, _, _, _, _))
+        .WillByDefault([&](auto &, auto &, auto &, auto &, nixlBackendReqH *&, auto *) {
+            ++posts;
+            return NIXL_IN_PROG;
+        });
+    ON_CALL(transport, checkXfer(_)).WillByDefault([&](nixlBackendReqH *) {
+        return payload_status;
+    });
+
+    nixlOperationsXferReqH *request = nullptr;
+    ASSERT_NO_FATAL_FAILURE(makeRead(0, 2, request, options()));
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    EXPECT_TRUE(progressUntil([&] { return target_.control.encodePosts == 2; }));
+    // The next manual pass polls the two encodes and posts both payloads.
+    EXPECT_EQ(target_.operations->getNotifs(received_), NIXL_SUCCESS);
+    EXPECT_EQ(posts, 2u);
+
+    const gtest::LogIgnoreGuard transport_poll("MOCK_BACKEND.*returned error status");
+    payload_status = NIXL_ERR_BACKEND;
+    EXPECT_EQ(await(request), NIXL_ERR_BACKEND);
+    EXPECT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+}
+
+TEST_F(operationsReadTest, ReturnsDecodedAndRawChunksWithIdleResponder) {
+    sender_.operationsProgress = true;
+    target_.operationsProgress = true;
+    target_.control.failEncodePrepare = 1;
+    target_.control.failEncodePoll = 1;
+    const gtest::LogIgnoreGuard encode_prepare("MOCK_CODEC.*failed to prepare the transfer");
+    const gtest::LogIgnoreGuard encode_poll("MOCK_CODEC.*returned error status");
+    ASSERT_NO_FATAL_FAILURE(createPeers());
+    ASSERT_NO_FATAL_FAILURE(registerHostBuffers());
+
+    for (size_t i = 0; i < 4; ++i) {
+        std::fill_n(destination_.begin() + i * block_bytes, block_bytes, i == 2 ? 0x31 : 0x21 + i);
+    }
+    auto args = options(true);
+    args.notif = "at creation";
+    nixlOperationsXferReqH *request = nullptr;
+    ASSERT_NO_FATAL_FAILURE(makeRead(0, 4, request, args));
+    ASSERT_EQ(sender_.operations->postXferReq(request, nixl_blob_t{"read decoded"}), NIXL_IN_PROG);
+
+    auto status = NIXL_IN_PROG;
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    do {
+        status = sender_.operations->getXferStatus(request);
+        std::this_thread::sleep_for(1ms);
+    } while (status == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline);
+    ASSERT_EQ(status, NIXL_SUCCESS);
+    EXPECT_EQ(source_, destination_);
+    EXPECT_EQ(sender_.control.decodePrepares, 2u);
+    EXPECT_EQ(sender_.control.decodePosts, 2u);
+    EXPECT_EQ(target_.control.encodePrepares, 4u);
+    EXPECT_EQ(target_.control.encodePosts, 3u);
+    nixl_xfer_telem_t telemetry{};
+    ASSERT_EQ(sender_.operations->getXferTelemetry(request, telemetry), NIXL_SUCCESS);
+    EXPECT_EQ(telemetry.totalBytes, 3 * block_bytes + 2);
+    ASSERT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+    ASSERT_TRUE(progressUntil([&] { return !received_.empty(); }));
+    EXPECT_EQ(received_[sender_name], (std::vector<nixl_blob_t>{"read decoded"}));
+}
+
+TEST_F(operationsReadTest, DecodeFailureDrainsBothPeersAndIsolatesConcurrentRead) {
+    sender_.control.failDecode = 1;
+    sender_.control.holdDecode = true;
+    sender_.control.holdDecodeAttempt = 2;
+    target_.control.holdEncode = 3;
+    const gtest::LogIgnoreGuard decode_failure("MOCK_CODEC.*returned error status");
+    ASSERT_NO_FATAL_FAILURE(createPeers());
+    ASSERT_NO_FATAL_FAILURE(registerHostBuffers());
+    destination_.fill(0x31);
+    source_.fill(0x6a);
+
+    nixlOperationsXferReqH *bad = nullptr, *good = nullptr;
+    const auto args = options();
+    ASSERT_NO_FATAL_FAILURE(makeRead(0, 3, bad, args));
+    ASSERT_EQ(sender_.operations->postXferReq(bad), NIXL_IN_PROG);
+    const bool admitted = progressUntil([&] {
+        EXPECT_EQ(sender_.operations->getXferStatus(bad), NIXL_IN_PROG);
+        return sender_.control.decodePosts == 2 && target_.control.encodePosts == 3;
+    });
+    EXPECT_TRUE(admitted);
+    sender_.control.holdDecode = false;
+    EXPECT_TRUE(progressUntil([&] {
+        EXPECT_EQ(sender_.operations->getXferStatus(bad), NIXL_IN_PROG);
+        return sender_.control.decodeFailures == 1;
+    }));
+
+    // Let the local decode drain while the responder still owns the third encode.
+    sender_.control.holdDecodeAttempt = 0;
+    ASSERT_NO_FATAL_FAILURE(makeRead(3, 1, good, args));
+    ASSERT_EQ(sender_.operations->postXferReq(good), NIXL_IN_PROG);
+    const auto good_status = await(good);
+    const auto bad_while_responder_held = sender_.operations->getXferStatus(bad);
+    target_.control.holdEncode = 0;
+    ASSERT_EQ(good_status, NIXL_SUCCESS);
+    EXPECT_EQ(bad_while_responder_held, NIXL_IN_PROG);
+    ASSERT_EQ(await(bad), NIXL_ERR_BACKEND);
+    ASSERT_EQ(sender_.operations->releaseXferReq(bad), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releaseXferReq(good), NIXL_SUCCESS);
+
+    std::fill_n(source_.begin(), 3 * block_bytes, 0x6a);
+    ASSERT_NO_FATAL_FAILURE(makeRead(3, 1, good, args));
+    ASSERT_EQ(sender_.operations->postXferReq(good), NIXL_IN_PROG);
+    ASSERT_EQ(await(good), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releaseXferReq(good), NIXL_SUCCESS);
+    EXPECT_TRUE(std::all_of(source_.begin(), source_.begin() + 3 * block_bytes, [](uint8_t value) {
+        return value == 0x6a;
+    }));
+    EXPECT_TRUE(std::equal(
+        source_.begin() + 3 * block_bytes, source_.end(), destination_.begin() + 3 * block_bytes));
+}
+
+TEST_F(operationsReadTest, CapturesEncodedSizeOnResponderAndRejectsSelfRead) {
+    sender_.capture = false;
+    ASSERT_NO_FATAL_FAILURE(createPeers());
+    ASSERT_NO_FATAL_FAILURE(registerHostBuffers());
+    const auto args = options();
+    nixl_xfer_dlist_t local(DRAM_SEG);
+    local.addDesc({address(source_), block_bytes, 0});
+    nixlOperationsXferReqH *request = nullptr;
+    EXPECT_EQ(
+        sender_.operations->createXferReq(NIXL_READ, local, local, sender_name, request, &args),
+        NIXL_ERR_NOT_SUPPORTED);
+    EXPECT_EQ(request, nullptr);
+
+    nixlOperationsDlistH *local_list = nullptr, *self_list = nullptr;
+    ASSERT_EQ(sender_.operations->prepXferDlist(local, local_list), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->prepXferDlist(sender_name, local, self_list), NIXL_SUCCESS);
+    const std::array indices{0};
+    EXPECT_EQ(sender_.operations->makeXferReq(
+                  NIXL_READ, local_list, indices, self_list, indices, request, &args),
+              NIXL_ERR_NOT_SUPPORTED);
+    EXPECT_EQ(request, nullptr);
+    ASSERT_EQ(sender_.operations->releasedDlistH(local_list), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releasedDlistH(self_list), NIXL_SUCCESS);
+
+    destination_.fill(0x31);
+    ASSERT_NO_FATAL_FAILURE(makeRead(0, 1, request, args));
+    ASSERT_EQ(sender_.operations->postXferReq(request), NIXL_IN_PROG);
+    ASSERT_EQ(await(request), NIXL_SUCCESS);
+    EXPECT_EQ(sender_.control.decodePosts, 1u);
+    EXPECT_TRUE(std::equal(source_.begin(), source_.begin() + block_bytes, destination_.begin()));
+    nixl_xfer_telem_t telemetry{};
+    EXPECT_EQ(sender_.operations->getXferTelemetry(request, telemetry), NIXL_ERR_NO_TELEMETRY);
+    ASSERT_EQ(sender_.operations->releaseXferReq(request), NIXL_SUCCESS);
+}
+
+TEST_F(operationsReadTest, OppositeReadsShareAnIdAndIgnoreLateControls) {
+    ASSERT_NO_FATAL_FAILURE(createPeers());
+    ASSERT_NO_FATAL_FAILURE(registerHostBuffers());
+    std::fill_n(destination_.begin(), block_bytes, 0x31);
+    std::fill_n(source_.begin() + block_bytes, block_bytes, 0x32);
+
+    nixlOperationsXferReqH *forward = nullptr, *reverse = nullptr;
+    const auto args = options();
+    ASSERT_NO_FATAL_FAILURE(makeRead(0, 1, forward, args));
+    auto reverse_args = args;
+    reverse_args.ops.front().backendCfg->handle = target_.codec;
+    reverse_args.ops.back().backendCfg->handle = target_.codec;
+    nixl_xfer_dlist_t local(DRAM_SEG), remote(DRAM_SEG);
+    local.addDesc({address(destination_) + block_bytes, block_bytes, 0});
+    remote.addDesc({address(source_) + block_bytes, block_bytes, 0});
+    ASSERT_EQ(target_.operations->createXferReq(
+                  NIXL_READ, local, remote, sender_name, reverse, &reverse_args),
+              NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->postXferReq(forward), NIXL_IN_PROG);
+    ASSERT_EQ(target_.operations->postXferReq(reverse), NIXL_IN_PROG);
+
+    auto forward_status = NIXL_IN_PROG, reverse_status = NIXL_IN_PROG;
+    ASSERT_TRUE(progressUntil([&] {
+        forward_status = sender_.operations->getXferStatus(forward);
+        reverse_status = target_.operations->getXferStatus(reverse);
+        return forward_status != NIXL_IN_PROG && reverse_status != NIXL_IN_PROG;
+    }));
+    EXPECT_EQ(forward_status, NIXL_SUCCESS);
+    EXPECT_EQ(reverse_status, NIXL_SUCCESS);
+    EXPECT_TRUE(
+        std::equal(source_.begin(), source_.begin() + 2 * block_bytes, destination_.begin()));
+    ASSERT_EQ(sender_.operations->releaseXferReq(forward), NIXL_SUCCESS);
+    ASSERT_EQ(target_.operations->releaseXferReq(reverse), NIXL_SUCCESS);
+
+    ASSERT_EQ(target_.agent->genNotif(sender_name, serialize(readAbortAck{1})), NIXL_SUCCESS);
+    ASSERT_EQ(target_.agent->genNotif(sender_name, serialize(readReject{1, NIXL_ERR_BACKEND})),
+              NIXL_SUCCESS);
+    ASSERT_EQ(sender_.agent->genNotif(target_name, serialize(readAbort{1})), NIXL_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(makeRead(0, 1, forward, args));
+    ASSERT_EQ(sender_.operations->postXferReq(forward), NIXL_IN_PROG);
+    EXPECT_EQ(await(forward), NIXL_SUCCESS);
+    ASSERT_EQ(sender_.operations->releaseXferReq(forward), NIXL_SUCCESS);
+}
+
+TEST_F(operationsReadTest, ResolvesResponderCodecAndWritesRawPayload) {
+    ASSERT_NO_FATAL_FAILURE(createPeers(false));
+    ASSERT_NO_FATAL_FAILURE(registerHostBuffers());
+    target_.control.failEncodePost = 1;
+    destination_.fill(0x31);
+    const gtest::LogIgnoreGuard encode_post("MOCK_CODEC.*failed to post the transfer");
+    constexpr size_t slot = 32 * 1024 * 1024;
+    readQuery query{
+        1,
+        1,
+        slot,
+        slot,
+        DRAM_SEG,
+        DRAM_SEG,
+        "ABSENT_CODEC",
+        {},
+        {{{address(destination_), block_bytes, 0}, {address(source_), block_bytes, 0}}}};
+    const auto exchange_query = [&](nixl_notifs_t &messages) {
+        ASSERT_EQ(sender_.agent->genNotif(target_name, serialize(query)), NIXL_SUCCESS);
+        EXPECT_TRUE(progressUntil([&] {
+            EXPECT_EQ(sender_.agent->getNotifs(messages), NIXL_SUCCESS);
+            return !messages.empty();
+        }));
+        ASSERT_EQ(messages[target_name].size(), 1u);
+    };
+    nixl_notifs_t messages;
+    ASSERT_NO_FATAL_FAILURE(exchange_query(messages));
+    const auto rejected = parseSymmetricMessage(messages[target_name].front());
+    ASSERT_TRUE(rejected);
+    const auto *reject = std::get_if<readReject>(&*rejected);
+    ASSERT_NE(reject, nullptr);
+    EXPECT_EQ(reject->id, query.id);
+    EXPECT_EQ(reject->status, NIXL_ERR_NOT_FOUND);
+    EXPECT_EQ(target_.control.encodePosts, 0u);
+    EXPECT_EQ(source_.front(), 0);
+
+    query.id++;
+    query.slotBytes /= 2;
+    query.codec = "MOCK_CODEC";
+    messages.clear();
+    ASSERT_NO_FATAL_FAILURE(exchange_query(messages));
+    const auto mismatch = parseSymmetricMessage(messages[target_name].front());
+    ASSERT_TRUE(mismatch);
+    reject = std::get_if<readReject>(&*mismatch);
+    ASSERT_NE(reject, nullptr);
+    EXPECT_EQ(reject->status, NIXL_ERR_INVALID_PARAM);
+
+    query.id++;
+    query.slotBytes = slot;
+    messages.clear();
+    ASSERT_NO_FATAL_FAILURE(exchange_query(messages));
+    const auto accepted = parseSymmetricMessage(messages[target_name].front());
+    ASSERT_TRUE(accepted);
+    const auto *posted = std::get_if<postedChunk>(&*accepted);
+    ASSERT_NE(posted, nullptr);
+    EXPECT_EQ(posted->id, query.id);
+    EXPECT_TRUE(posted->read);
+    EXPECT_TRUE(posted->raw);
+    EXPECT_EQ(target_.control.encodePosts, 1u);
+    EXPECT_TRUE(std::equal(source_.begin(), source_.begin() + block_bytes, destination_.begin()));
+}
+
 #ifdef HAVE_NVCOMP_OPERATIONS_TEST
 TEST_F(operationsWriteTest, UcxNvcompWrite) {
     // Use the configured CUDA-capable transport for this device-to-device WRITE.
     env_.popVar();
-    sender_.threaded = true;
-    target_.threaded = true;
+    sender_.operationsProgress = true;
+    target_.operationsProgress = true;
     ASSERT_NO_FATAL_FAILURE(createPeers(true, true));
     nixl_b_params_t params;
     nixl_mem_list_t mems;

@@ -49,3 +49,16 @@ If a payload send fails, the sender drains its outstanding work and
 returns the transport error. The target can still be writing or decoding
 earlier chunks. Destination reuse after a transport error requires
 coordination outside this API.
+
+## Symmetric compressed READ
+
+Use the same operation list as for a symmetric WRITE. The responder
+resolves the encoder against its local codec configuration and chooses a
+transport for each payload WRITE, including raw fallback. Enable
+`captureTelemetry` on the responder's core agent to measure encoded chunks.
+The initiator completes after receiving and decoding the payload.
+
+After a decode failure, the initiator drains its local work and waits for
+the responder to acknowledge that its outstanding writes have drained.
+When the responder application is idle, enable both its operations and
+transport progress threads.
