@@ -155,6 +155,14 @@ nixlbench --backend INFINIA
 
 For backend-specific options not listed on this page, see the corresponding backend page in the [User Guide](/nixl/user-guide/backend-selection).
 
+## Operations Agent Transfers
+
+Enable operations when building NIXL to benchmark plain wrapper copies
+with `--operations=xfer` or symmetric compression with
+`--operations=compress,xfer,decompress`. See the
+[NIXLBench operations guide](https://github.com/ai-dynamo/nixl/blob/main/benchmark/nixlbench/README.md#operations-agent-transfers)
+for GPU, buffer, and progress settings.
+
 ## CLI Options
 
 ### Core Configuration
