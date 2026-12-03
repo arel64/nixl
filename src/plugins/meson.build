@@ -28,6 +28,10 @@ if enabled_plugins.get('NVCOMP')
     subdir('nvcomp')
 endif
 
+if enabled_plugins.get('KVTC')
+    subdir('kvtc')
+endif
+
 if enabled_plugins.get('POSIX')
     subdir('posix')
 endif
