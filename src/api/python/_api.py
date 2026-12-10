@@ -619,6 +619,7 @@ class nixl_agent:
         notif_msg: bytes = b"",
         backends: list[str] = [],
         skip_desc_merge: bool = False,
+        track_flags: int = 0,
         *,
         custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
@@ -636,6 +637,7 @@ class nixl_agent:
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
             skip_desc_merge: Deprecated: Whether to skip descriptor merging optimization.
+            track_flags: Bitmask selecting which per-entry transfer events to collect.
             custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
@@ -656,6 +658,7 @@ class nixl_agent:
             notif_msg,
             handle_list,
             skip_desc_merge,
+            track_flags,
             custom_param=custom_param,
         )
 
@@ -669,6 +672,7 @@ class nixl_agent:
         remote_agent: Union[str, bytes],
         notif_msg: bytes = b"",
         backends: list[str] = [],
+        track_flags: int = 0,
         *,
         custom_param: bytes = b"",
     ) -> nixl_xfer_handle:
@@ -686,6 +690,7 @@ class nixl_agent:
             notif_msg: Optional notification message.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
             backends: Optional list of backend names to limit which backends NIXL can use.
+            track_flags: Bitmask selecting which per-entry transfer events to collect.
             custom_param: Opaque bytes passed to the selected backend at request creation.
 
         Returns:
@@ -704,6 +709,7 @@ class nixl_agent:
             remote_agent,
             notif_msg,
             handle_list,
+            track_flags,
             custom_param=custom_param,
         )
 
@@ -743,10 +749,31 @@ class nixl_agent:
         status = self.agent.getXferStatus(handle._handle)
         if status == nixlBind.NIXL_SUCCESS:
             return "DONE"
-        elif status == nixlBind.NIXL_IN_PROG:
+        elif (
+            status == nixlBind.NIXL_IN_PROG or status == nixlBind.NIXL_IN_PROG_WITH_ERR
+        ):
             return "PROC"
         else:
             return "ERR"
+
+    def get_xfer_status_with_events(
+        self,
+        handle: nixl_xfer_handle,
+        events: nixlBind.nixlXferEntryEvents,
+    ) -> int:
+        """
+        @brief Poll per-entry transfer status for requests created with track_flags.
+
+        Pass the same ``nixlXferEntryEvents`` instance on each poll to avoid per-call
+        allocations (append-only event list). Does not raise for in-progress statuses.
+
+        @param handle Transfer handle from make_prepped_xfer or initialize_xfer (must have been
+               created with non-zero track_flags).
+        @param events Container created once (e.g. ``nixlBind.nixlXferEntryEvents()``) and reused.
+        @return Raw status code (nixl_status_t), e.g. NIXL_SUCCESS, NIXL_IN_PROG,
+                NIXL_IN_PROG_WITH_ERR, or an error code.
+        """
+        return self.agent.getXferStatus(handle._handle, events)
 
     def get_xfer_telemetry(
         self, handle: nixl_xfer_handle
